@@ -502,8 +502,8 @@ def host_can_boot(architecture):
 def export_disk(name, workdir, timeout=3600):
     """Stop a test VM, export it, and unpack its root disk sparse. Returns the disk path.
 
-    Ubuntu Core has no LXD agent and this workspace reaches test machines with
-    `lxc exec` only, so the booted system is read from its disk instead of a shell.
+    Ubuntu Core has no LXD agent, so `lxc exec` cannot reach it, and the pipeline does
+    not log in to the device; the booted system is read from its disk instead.
     """
     if not owned(name):
         raise LxdError(f"refusing to export {name}: not created by this skill")

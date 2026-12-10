@@ -1,11 +1,26 @@
 ---
 name: ubuntu-core-image
-description: Turn a device description into a signed, built and boot-tested Ubuntu Core image without the Model Builder GUI. Writes the model JSON, hands the user the snap sign command, builds with ubuntu-image (imagecraft optional, the planned main builder) in an LXD VM, and boot-tests in a second LXD VM. Use whenever the user mentions Ubuntu Core models, model assertions, system-user assertions, imagecraft, ubuntu-image, custom Ubuntu Core images, gadget or kernel snaps, auto-import.assert, or wants a bootable Ubuntu Core image for a device, even if they do not name the tools.
+description: >
+  Turn a device description into a signed, built and boot-tested Ubuntu Core image without the
+  Model Builder GUI. Writes the model JSON, hands the user the snap sign command, builds with
+  ubuntu-image (imagecraft optional, the planned main builder) in an LXD VM, and boot-tests in a
+  second LXD VM. Use whenever the user mentions Ubuntu Core models, model assertions, system-user
+  assertions, imagecraft, ubuntu-image, custom Ubuntu Core images, gadget or kernel snaps,
+  auto-import.assert, or wants a bootable Ubuntu Core image for a device, even if they do not name
+  the tools. WHEN: build an Ubuntu Core image, UC24 or UC26 image for a pc, Raspberry Pi, EC2 or
+  other board, write or sign a model assertion, add a system user, seed local or store snaps,
+  increase the seed size, boot-test a Core image.
+metadata:
+  author: Cruzh3r2107
+  version: "1.0.0"
+  tags: [ubuntu-core, model-assertion, ubuntu-image, imagecraft, lxd, snap]
 ---
 
 # Ubuntu Core Image
 
 Device description in; three files out: `<name>.json` (unsigned model), `<name>.model` (signed by the user), `<name>.img`. Plus `<name>.system-user.json` and `<name>.system-user.assert` when a system user is included. Logs and reports go to `work/`.
+
+**A run succeeds when:** the user signed `<name>.model` themselves; it matches `<name>.json`; the image installs, reaches run mode and finishes seeding in the boot test (or a hardware bundle is produced for boards that cannot boot here); every skipped check is reported as skipped; and no test VM is left behind.
 
 ## Trust boundary
 

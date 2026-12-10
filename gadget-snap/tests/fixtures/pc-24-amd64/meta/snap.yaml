@@ -1,0 +1,20 @@
+name: pc
+version: 24-0.1
+summary: PC gadget for generic devices
+description: |
+  This gadget enables generic pc devices to work with Ubuntu Core
+type: gadget
+architectures:
+- amd64
+base: core24
+assumes:
+- snapd2.63
+confinement: strict
+grade: stable
+environment:
+  LD_LIBRARY_PATH: ${SNAP_LIBRARY_PATH}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+  PATH: $SNAP/usr/sbin:$SNAP/usr/bin:$SNAP/sbin:$SNAP/bin:$PATH
+hooks:
+  prepare-device:
+    environment:
+      MODEL_APIKEY: ''

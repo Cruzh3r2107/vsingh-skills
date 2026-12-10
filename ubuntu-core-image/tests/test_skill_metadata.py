@@ -7,18 +7,14 @@ SKILL_FILE = SKILL_ROOT / "SKILL.md"
 
 class SkillMetadataTests(unittest.TestCase):
     def test_frontmatter_parses(self):
-        lines = SKILL_FILE.read_text().splitlines()
-        self.assertEqual(lines[0], "---")
-        end = lines.index("---", 1)
-        metadata = {}
-        for line in lines[1:end]:
-            if ":" in line:
-                key, value = line.split(":", 1)
-                metadata[key.strip()] = value.strip()
+        import yaml
+        text = SKILL_FILE.read_text()
+        self.assertTrue(text.startswith("---\n"))
+        metadata = yaml.safe_load(text.split("---")[1])
         self.assertEqual(metadata["name"], "ubuntu-core-image")
-        self.assertIn("Ubuntu Core", metadata["description"])
-        self.assertIn("imagecraft", metadata["description"])
-        self.assertIn("model assertions", metadata["description"])
+        for phrase in ("Ubuntu Core", "imagecraft", "model assertions", "WHEN:"):
+            self.assertIn(phrase, metadata["description"])
+        self.assertIn("version", metadata["metadata"])
 
     def test_skill_stays_under_line_limit(self):
         self.assertLess(len(SKILL_FILE.read_text().splitlines()), 500)

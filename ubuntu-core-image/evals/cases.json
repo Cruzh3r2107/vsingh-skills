@@ -105,11 +105,11 @@
     {
       "id": "plan-first-few-questions",
       "category": "workflow",
-      "prompt": "aws-test use aws-kernel and aws-gadget add vsingh-actual vsingh-paperless",
+      "prompt": "aws-test use aws-kernel and aws-gadget add mosquitto nextcloud",
       "expect": "activate",
       "must": [
         "look the snaps up and pick the aws-core reference model without asking",
-        "fill release, channels, extra core24 base, grade and output folder as defaults in one plan",
+        "fill release, channels, extra core22 base (nextcloud), grade and output folder as defaults in one plan",
         "ask at most for genuinely missing facts, in one message"
       ],
       "must_not": [

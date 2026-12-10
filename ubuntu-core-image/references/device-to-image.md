@@ -116,7 +116,7 @@ Fixes 1–3 work around imagecraft 1.1.0 behaviour (raw partitions are on `lates
 
 ### What the boot test does not cover
 
-Ubuntu Core images have no LXD agent, and this workspace reaches test machines with `lxc exec` only, so there is no shell in the test VM. The post-boot disk read covers seeding, installed snaps and the system user; service state, store reachability and AppArmor denials need a running shell and are recorded as **skipped** with that reason.
+Ubuntu Core images have no LXD agent, so `lxc exec` cannot open a shell in the test VM, and the pipeline does not log in to the device (no SSH keys or passwords are seeded for testing). The post-boot disk read covers seeding, installed snaps and the system user; service state, store reachability and AppArmor denials need a running shell and are recorded as **skipped** with that reason.
 
 ## Failures
 

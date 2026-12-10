@@ -1,6 +1,24 @@
 ---
 name: gadget-snap
-description: Create, inspect, edit, customise and repack Ubuntu Core gadget snaps (meta/gadget.yaml + meta/snap.yaml) for amd64 and arm64, covering everything the Gadget Editor snap does without its GUI. Use it to find and download store gadgets (pc, pi, azure-gadget, gce-gadget, renesas-rz ...) for any architecture, resize ubuntu-seed / ubuntu-data partitions, rename the volume (image file name), add or remove auto-connections and default snap configuration (defaults), manage kernel-cmdline allow/append/remove, declare gadget interface slots (gpio, i2c, spi, serial-port, pwm), set the store API key (MODEL_APIKEY / prepare-device hook), rename the gadget or change its version, and repack without rebuilding from source. Also use it to fork a reference gadget into a brand-new one or to edit a gadget source tree (snapcraft.yaml + gadget.yaml). Trigger whenever the user mentions a gadget snap, gadget.yaml, partition layout of an Ubuntu Core image, auto-connecting interfaces at first boot, seeding snap config, Ubuntu Core kernel command line, or the gadget-editor snap, even if they don't name the file.
+description: >
+  Create, inspect, edit, customise and repack Ubuntu Core gadget snaps (meta/gadget.yaml +
+  meta/snap.yaml) for amd64 and arm64, covering everything the Gadget Editor snap does without its
+  GUI. Use it to find and download store gadgets (pc, pi, azure-gadget, gce-gadget, renesas-rz
+  ...) for any architecture, resize ubuntu-seed / ubuntu-data partitions, rename the volume (image
+  file name), add or remove auto-connections and default snap configuration (defaults), manage
+  kernel-cmdline allow/append/remove, declare gadget interface slots (gpio, i2c, spi, serial-port,
+  pwm), set the store API key (MODEL_APIKEY / prepare-device hook), rename the gadget or change
+  its version, and repack without rebuilding from source. Also use it to fork a reference gadget
+  into a brand-new one or to edit a gadget source tree (snapcraft.yaml + gadget.yaml). Trigger
+  whenever the user mentions a gadget snap, gadget.yaml, partition layout of an Ubuntu Core image,
+  auto-connecting interfaces at first boot, seeding snap config, Ubuntu Core kernel command line,
+  or the gadget-editor snap, even if they don't name the file. WHEN: edit gadget.yaml, resize
+  ubuntu-seed or ubuntu-data, gadget defaults, auto-connect interfaces at first boot, Ubuntu Core
+  kernel command line, gadget interface slots, store API key, rename or repack a gadget snap.
+metadata:
+  author: Cruzh3r2107
+  version: "1.0.0"
+  tags: [ubuntu-core, gadget, gadget-yaml, snap]
 ---
 
 # Gadget snap
@@ -8,6 +26,8 @@ description: Create, inspect, edit, customise and repack Ubuntu Core gadget snap
 A gadget snap defines an Ubuntu Core device: the disk layout and boot assets (`meta/gadget.yaml`), first-boot snap configuration and interface connections, kernel command-line policy, the interface slots the board exposes, and device onboarding (the `prepare-device` hook). This skill reproduces every function of the Gadget Editor snap (`snapcraft.io/gadget-editor`, source `github.com/ogra1/gadget-editor`) as an agent workflow, and adds creation from scratch and source-tree editing.
 
 The core idea is the same as Gadget Editor: **a published gadget is a squashfs. Unpack it, edit the YAML as text, validate, repack.** No compile step, so an amd64 workstation can produce arm64 gadgets.
+
+**A run succeeds when:** `validate` reports 0 errors (`snap pack --check-skeleton` included), the user has seen the diff against `.orig`, the packed `.snap` contains the edit, and the user knows it is unsigned (dangerous model, or upload under their own name).
 
 ## Tools
 

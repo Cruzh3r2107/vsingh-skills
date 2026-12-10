@@ -506,7 +506,7 @@ class Pipeline:
             elif self.user_delivery == "usb":
                 self.skip("post-boot", "system-user-created", "user arrives by USB stick on the real device; not part of the image")
             self.skip("post-boot", "services-and-denials",
-                      "service state and AppArmor denials need a running shell; Ubuntu Core has no LXD agent and this workspace allows lxc exec only")
+                      "service state and AppArmor denials need a shell in the running device; Ubuntu Core has no LXD agent, and the pipeline does not log in to the device")
         except (uc_lxd.LxdError, OSError, subprocess.SubprocessError) as exc:
             self.check("post-boot", "disk-read", False, str(exc))
             if console_note:

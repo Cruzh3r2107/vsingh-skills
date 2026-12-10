@@ -194,6 +194,7 @@ def cmd_unpack(a):
         if not a.force:
             raise SystemExit(f"{dest} exists; pass --force to replace it")
         shutil.rmtree(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)  # unsquashfs only creates the last level
     r = subprocess.run(["unsquashfs", "-q", "-n", "-d", str(dest), str(snap)], capture_output=True, text=True)
     if r.returncode:
         raise SystemExit(f"unsquashfs failed: {r.stderr.strip()}")

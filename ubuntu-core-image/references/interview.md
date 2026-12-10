@@ -55,8 +55,8 @@ Not a stop: a **gadget change** (bigger seed because `new-model` exited 3 or the
 ```
 Model      aws-test  (UC26, amd64, grade dangerous, from aws-core-26-amd64)
 Snaps      snapd latest/stable, aws-kernel 26/stable, aws-gadget 26/stable,
-           core26 cloud-init/stable, core24 (for vsingh-paperless),
-           console-conf 26/stable, vsingh-actual, vsingh-paperless
+           core26 cloud-init/stable, core22 (for nextcloud),
+           console-conf 26/stable, mosquitto, nextcloud
 Login      system user 'ops' built into the image (SSH key, valid 365 days) + console-conf
 Output     ~/uc-images/aws-test/{aws-test.json, aws-test.model, aws-test.img}
 You sign   aws-test.json -> aws-test.model; aws-test.system-user.json -> aws-test.system-user.assert
