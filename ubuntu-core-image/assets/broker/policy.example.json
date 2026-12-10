@@ -1,0 +1,100 @@
+{
+  "version": 1,
+  "broker": {
+    "approvers": [
+      "replace-with-human-user"
+    ],
+    "request_ttl_seconds": 300
+  },
+  "signer": {
+    "type": "snap"
+  },
+  "profiles": {
+    "prod-pi": {
+      "kind": "human",
+      "approval": "human",
+      "production_key": true,
+      "authority_id": "replace-with-authority-id",
+      "brand_id": "replace-with-brand-id",
+      "store": "https://dashboard.snapcraft.io/",
+      "key_alias": "prod-pi-key",
+      "key_fingerprint": "replace-with-public-fingerprint",
+      "allowed_assertion_types": [
+        "model"
+      ],
+      "allowed_models": [
+        "my-pi-*"
+      ],
+      "allowed_grades": [
+        "dangerous",
+        "signed",
+        "secured"
+      ],
+      "allowed_snap_sources": [
+        "store",
+        "local"
+      ],
+      "required_snaps": [
+        "my-pi-gadget",
+        "my-pi-kernel",
+        "core24",
+        "snapd"
+      ],
+      "max_validity_seconds": 86400
+    },
+    "ci-test": {
+      "kind": "ci",
+      "approval": "auto",
+      "production_key": false,
+      "authority_id": "replace-with-test-authority-id",
+      "brand_id": "replace-with-test-brand-id",
+      "key_alias": "ci-test-key",
+      "key_fingerprint": "replace-with-ci-public-fingerprint",
+      "allowed_assertion_types": [
+        "model"
+      ],
+      "allowed_models": [
+        "test-*"
+      ],
+      "allowed_grades": [
+        "dangerous"
+      ],
+      "allowed_snap_sources": [
+        "store",
+        "local"
+      ],
+      "required_snaps": [
+        "test-gadget",
+        "test-kernel",
+        "core24",
+        "snapd"
+      ],
+      "max_validity_seconds": 3600
+    },
+    "prod-pi-users": {
+      "kind": "human",
+      "approval": "human",
+      "production_key": true,
+      "authority_id": "replace-with-authority-id",
+      "brand_id": "replace-with-brand-id",
+      "key_alias": "prod-pi-users-key",
+      "key_fingerprint": "replace-with-public-fingerprint",
+      "chain": true,
+      "allowed_assertion_types": [
+        "system-user"
+      ],
+      "allowed_models": [
+        "my-pi-*"
+      ],
+      "allowed_grades": [
+        "dangerous"
+      ],
+      "allowed_snap_sources": [
+        "store",
+        "local"
+      ],
+      "required_snaps": [],
+      "max_validity_seconds": 86400
+    }
+  }
+}

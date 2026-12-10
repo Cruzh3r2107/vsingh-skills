@@ -1,0 +1,48 @@
+{
+  "type": "model",
+  "series": "16",
+  "profile": "test-profile",
+  "model": "test-model",
+  "architecture": "arm64",
+  "base": "core24",
+  "grade": "secured",
+  "system-user-authority": "*",
+  "validation-sets": [
+    {
+      "name": "canonical",
+      "mode": "enforce",
+      "sequence": 1
+    }
+  ],
+  "storage-safety": "encrypted",
+  "serial-authority": [
+    "test-account"
+  ],
+  "snaps": [
+    {
+      "name": "test-gadget",
+      "type": "gadget",
+      "id": "gadget00000000000000000000000000"
+    },
+    {
+      "name": "test-kernel",
+      "type": "kernel",
+      "id": "kernel00000000000000000000000000"
+    },
+    {
+      "name": "core24",
+      "type": "base",
+      "id": "core2400000000000000000000000000"
+    },
+    {
+      "name": "snapd",
+      "type": "snapd",
+      "id": "snapd000000000000000000000000000"
+    },
+    {
+      "name": "test-app",
+      "type": "app",
+      "id": "testapp0000000000000000000000000"
+    }
+  ]
+}

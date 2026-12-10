@@ -1,0 +1,26 @@
+type: model
+series: 16
+authority-id: test-account
+brand-id: test-account
+model: ubuntu-core-24-raspberry-pi-arm64
+architecture: arm64
+base: core24
+grade: dangerous
+snaps:
+  -
+    name: pi
+    type: gadget
+  -
+    name: pi-kernel
+    type: kernel
+  -
+    name: core24
+    type: base
+  -
+    name: snapd
+    type: snapd
+  -
+    name: console-conf
+    type: app
+
+UExBQ0VIT0xERVI=

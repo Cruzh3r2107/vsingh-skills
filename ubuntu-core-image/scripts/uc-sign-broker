@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+import argparse
+import getpass
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import uc_broker
+
+
+def command_ping(args):
+    response = uc_broker.broker_request(args.socket, {"action": "ping"})
+    print(json.dumps(response, indent=2, sort_keys=True))
+    return 0
+
+
+def command_pending(args):
+    response = uc_broker.broker_request(args.socket, {"action": "pending"})
+    print(json.dumps(response, indent=2, sort_keys=True))
+    return 0
+
+
+def command_approve(args):
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        print("approve must run in the broker's own terminal", file=sys.stderr)
+        return 2
+    status = uc_broker.broker_request(
+        args.socket,
+        {"action": "status", "request_id": args.request_id},
+    )
+    print(f"request: {status['request_id']}")
+    print(f"profile: {status['profile']}")
+    print(f"summary: {status['summary']}")
+    print(f"payload hash: {status['approved_hash']}")
+    print(f"key fingerprint: {status['key_fingerprint']}")
+    typed = input("Type the full payload hash to approve, or press Enter to cancel: ").strip()
+    if typed != status["approved_hash"]:
+        print("approval cancelled; hash did not match", file=sys.stderr)
+        return 1
+    response = uc_broker.broker_request(
+        args.socket,
+        {
+            "action": "approve",
+            "request_id": args.request_id,
+            "payload_hash": status["approved_hash"],
+            "approver": getpass.getuser(),
+        },
+    )
+    print("signed" if response["status"] == "signed" else response["status"])
+    return 0 if response["status"] == "signed" else 1
+
+
+def command_prefetch(args):
+    snaps = [
+        {"name": name, "channel": args.channel, "architecture": args.architecture}
+        for name in args.snap
+    ]
+    response = uc_broker.broker_request(args.socket, {"action": "prefetch", "snaps": snaps})
+    print(json.dumps(response, indent=2, sort_keys=True))
+    return 0
+
+
+def command_key(args):
+    if args.action == "list":
+        result = subprocess.run(["snap", "keys"], capture_output=True, text=True, check=False)
+        if result.returncode != 0:
+            print("key listing failed", file=sys.stderr)
+            return 1
+        print(result.stdout, end="")
+        return 0
+    config = uc_broker.load_policy(args.policy)
+    profile = config["profiles"].get(args.profile)
+    if profile is None:
+        print("profile is not configured", file=sys.stderr)
+        return 1
+    if not sys.stdin.isatty():
+        print("key creation and registration must run in the broker's terminal", file=sys.stderr)
+        return 2
+    command = ["snap", "create-key" if args.action == "create" else "register-key", profile["key_alias"]]
+    result = subprocess.run(command, check=False)
+    return result.returncode
+
+
+def command_check(args):
+    try:
+        config = uc_broker.load_policy(args.policy)
+    except uc_broker.BrokerError as exc:
+        print(json.dumps({"ok": False, "error": exc.as_dict()}, indent=2))
+        return 1
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "version": uc_broker.VERSION,
+                "policy_digest": config["_digest"],
+                "profiles": sorted(config["profiles"]),
+            },
+            indent=2,
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
+def command_serve(args):
+    config = uc_broker.load_policy(args.policy)
+    broker = uc_broker.Broker(config, args.audit)
+    server = uc_broker.BrokerUnixServer(
+        args.socket,
+        broker,
+        approver_uids=uc_broker.approver_uids(config),
+    )
+    server.serve_forever()
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Local signing broker for Ubuntu Core assertions")
+    parser.add_argument("--version", action="version", version=uc_broker.VERSION)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    serve = subparsers.add_parser("serve", help="run the broker on a Unix socket")
+    serve.add_argument("--policy", required=True)
+    serve.add_argument("--audit", required=True)
+    serve.add_argument("--socket", default=os.environ.get("UC_SIGN_BROKER_SOCKET", uc_broker.DEFAULT_SOCKET))
+    serve.set_defaults(func=command_serve)
+
+    check = subparsers.add_parser("check", help="validate the policy without starting the broker")
+    check.add_argument("--policy", required=True)
+    check.set_defaults(func=command_check)
+
+    ping = subparsers.add_parser("ping", help="read broker version and policy digest")
+    ping.add_argument("--socket", default=os.environ.get("UC_SIGN_BROKER_SOCKET", uc_broker.DEFAULT_SOCKET))
+    ping.set_defaults(func=command_ping)
+
+    pending = subparsers.add_parser("pending", help="list requests awaiting approval")
+    pending.add_argument("--socket", default=os.environ.get("UC_SIGN_BROKER_SOCKET", uc_broker.DEFAULT_SOCKET))
+    pending.set_defaults(func=command_pending)
+
+    approve = subparsers.add_parser("approve", help="approve a pending request from the broker terminal")
+    approve.add_argument("--request-id", required=True)
+    approve.add_argument("--socket", default=os.environ.get("UC_SIGN_BROKER_SOCKET", uc_broker.DEFAULT_SOCKET))
+    approve.set_defaults(func=command_approve)
+
+    prefetch = subparsers.add_parser("prefetch", help="download snaps through the broker")
+    prefetch.add_argument("--snap", action="append", required=True)
+    prefetch.add_argument("--channel")
+    prefetch.add_argument("--architecture")
+    prefetch.add_argument("--socket", default=os.environ.get("UC_SIGN_BROKER_SOCKET", uc_broker.DEFAULT_SOCKET))
+    prefetch.set_defaults(func=command_prefetch)
+
+    key = subparsers.add_parser("key", help="create, register, or list broker keys")
+    key.add_argument("action", choices=["create", "register", "list"])
+    key.add_argument("--profile")
+    key.add_argument("--policy", default="/etc/uc-sign-broker/policy.json")
+    key.set_defaults(func=command_key)
+
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except uc_broker.BrokerError as exc:
+        print(json.dumps({"ok": False, "error": exc.as_dict()}, indent=2, sort_keys=True), file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

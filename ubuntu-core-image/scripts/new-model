@@ -1,0 +1,486 @@
+#!/usr/bin/env python3
+"""Write an Ubuntu Core model (and optional system user) and the commands a human runs to sign them.
+
+The agent never signs. Top level of <out-dir>:
+
+  <name>.json               unsigned model, no identity headers   -> human signs -> <name>.model
+  <name>.system-user.json   unsigned system user (--system-user)  -> human signs -> <name>.system-user.assert
+
+work/SIGNING.md holds the exact commands; work/pipeline.json records the inputs
+for `image-pipeline`, which writes <name>.img next to them.
+
+Login rule: a device needs a way in. Without a system user the model must carry
+console-conf; it is added if the reference lacks it, and --no-console-conf is refused.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import shlex
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import uc_image
+import uc_model
+import uc_reference
+import uc_system_user
+
+# Friendly device names -> reference model suffix in snapcore/models.
+DEVICES = {
+    "pc": "amd64", "amd64": "amd64", "pc-amd64": "amd64", "x86": "amd64", "generic-amd64": "amd64",
+    "arm64": "arm64", "pc-arm64": "arm64", "generic-arm64": "arm64",
+    "pi": "pi-arm64", "rpi": "pi-arm64", "raspberry-pi": "pi-arm64", "pi-arm64": "pi-arm64",
+    "jetson": "tegra-jetson", "tegra-jetson": "tegra-jetson",
+    "renesas-rz": "renesas-rz-arm64", "kria": "amd-kria-arm64-beta",
+}
+ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{1,63}$")
+CLOUDS = ("aws", "azure")  # Canonical publishes <cloud>-core-<series>-amd64 references
+CORE_TYPES = ("gadget", "kernel", "base", "snapd")
+IDENTITY = ("authority-id", "brand-id", "sign-key-sha3-384", "revision", "timestamp", "store", "profile")
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def parse_store_snap(value):
+    name, _, channel = value.partition("@")
+    name = name.strip()
+    if not uc_model.SNAP_NAME_RE.match(name):
+        raise ValueError(f"invalid snap name: {name!r}")
+    return name, (channel.strip() or None)
+
+
+def load_reference(args):
+    if args.reference_file:
+        return uc_model.load_model(args.reference_file), str(args.reference_file)
+    device = args.device.lower()
+    suffix = DEVICES.get(device)
+    if device in CLOUDS:
+        name = f"{device}-core-{args.series}-amd64"
+    elif device.startswith(("ubuntu-core-",) + tuple(f"{c}-core-" for c in CLOUDS)):
+        name = args.device
+    else:
+        name = f"ubuntu-core-{args.series}-{suffix or device}"
+    record = uc_reference.get_reference(name, offline=args.offline)
+    return uc_model.load_model(record["path"]), name
+
+
+def local_snap(path, architecture):
+    path = Path(path).expanduser().resolve()
+    if not path.is_file():
+        raise ValueError(f"local snap not found: {path}")
+    result = uc_image.run_checked(["unsquashfs", "-cat", str(path), "meta/snap.yaml"])
+    import yaml
+    meta = yaml.safe_load(result.stdout) or {}
+    arches = meta.get("architectures") or ["all"]
+    arches = [a if isinstance(a, str) else (a.get("build-for") or [""])[0] for a in arches]
+    if "all" not in arches and architecture not in arches:
+        raise ValueError(f"{path.name} is built for {', '.join(arches)}, not {architecture}")
+    snap_type = meta.get("type", "app")
+    if snap_type == "os":
+        snap_type = "base"
+    return {
+        "name": meta["name"],
+        "type": snap_type,
+        "base": meta.get("base"),
+        "version": meta.get("version"),
+        "path": str(path),
+        "sha256": sha256(path),
+    }
+
+
+def build_model(args):
+    reference, reference_name = load_reference(args)
+    model = {key: value for key, value in reference.items() if key not in IDENTITY}
+    architecture = model["architecture"]
+    model["model"] = args.name
+    snaps = [dict(snap) for snap in model.get("snaps", [])]
+    notes = []
+
+    locals_ = [local_snap(path, architecture) for path in args.local_snap]
+    grade = args.grade or ("dangerous" if locals_ else "signed")
+    if locals_ and grade != "dangerous":
+        raise ValueError(f"local snaps need grade 'dangerous'; --grade {grade} would refuse unasserted snaps")
+    model["grade"] = grade
+    if args.storage_safety:
+        model["storage-safety"] = args.storage_safety
+    if grade == "secured" and model.get("storage-safety") == "unencrypted":
+        raise ValueError("secured models cannot be unencrypted")
+    if args.no_console_conf:
+        if not args.system_user:
+            raise ValueError("--no-console-conf without --system-user leaves the device with no way to log in; "
+                             "keep console-conf or add a system user")
+        snaps = [snap for snap in snaps if snap.get("name") != "console-conf"]
+    elif not any(snap.get("name") == "console-conf" for snap in snaps):
+        series = model["base"].replace("core", "") or "24"
+        channel = f"{series}/stable"
+        info = uc_model.lookup_snap("console-conf", channel, architecture, args.metadata)
+        snaps.append({"name": "console-conf", "type": "app", "id": info["snap-id"], "default-channel": channel})
+        notes.append("added console-conf" + ("" if args.system_user else ": no system user, so it is the only way to log in"))
+
+    def replace_or_add(entry):
+        nonlocal snaps
+        if entry["type"] in CORE_TYPES:
+            old = [snap["name"] for snap in snaps if snap.get("type") == entry["type"]]
+            snaps = [snap for snap in snaps if snap.get("type") != entry["type"]]
+            if old and old[0] != entry["name"]:
+                notes.append(f"replaced {entry['type']} {old[0]} with {entry['name']}")
+        snaps = [snap for snap in snaps if snap.get("name") != entry["name"]]
+        snaps.append(entry)
+
+    bases_needed = set()
+    for value in args.snap:
+        name, channel = parse_store_snap(value)
+        info = uc_model.lookup_snap(name, channel, architecture, args.metadata)
+        if not info.get("snap-id"):
+            raise ValueError(f"store returned no snap ID for {name}")
+        entry = {"name": name, "type": info.get("type") or "app", "id": info["snap-id"],
+                 "default-channel": channel or info.get("channel") or "latest/stable"}
+        if entry["type"] == "os":
+            entry["type"] = "base"
+        replace_or_add(entry)
+        if info.get("base"):
+            bases_needed.add(info["base"])
+    for item in locals_:
+        entry = {"name": item["name"], "type": item["type"]}
+        replace_or_add(entry)
+        if item.get("base") and item["type"] == "app":
+            bases_needed.add(item["base"])
+
+    if grade != "dangerous":
+        for snap in snaps:
+            if "id" not in snap:
+                info = uc_model.lookup_snap(snap["name"], snap.get("default-channel"), architecture, args.metadata)
+                if not info.get("snap-id"):
+                    raise ValueError(f"{snap['name']} has no snap ID; grade {grade} needs one for every snap")
+                snap["id"] = info["snap-id"]
+                notes.append(f"filled snap ID for {snap['name']} from the store")
+
+    present = {snap["name"] for snap in snaps}
+    for base in sorted(bases_needed - present - {"bare"}):
+        info = uc_model.lookup_snap(base, "latest/stable", architecture, args.metadata)
+        snaps.append({"name": base, "type": "base", "id": info["snap-id"], "default-channel": "latest/stable"})
+        notes.append(f"added base {base}, required by an app snap")
+
+    # Keep the four core snaps first, in the order snapd expects to see them.
+    def rank(snap):
+        if snap.get("type") in ("snapd", "kernel", "gadget"):
+            return ("snapd", "kernel", "gadget").index(snap["type"])
+        if snap.get("name") == model["base"]:
+            return 3
+        return 4
+
+    model["snaps"] = sorted(snaps, key=rank)  # stable: keeps reference order within a rank
+    model["timestamp"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    model = uc_model.ordered_model(model)
+
+    result = uc_model.validate_model(model)
+    if not result["ok"]:
+        raise ValueError("model failed validation: " + "; ".join(result["errors"]))
+    warnings = [w for w in result["warnings"] if not ("console-conf" in w and args.system_user)]
+    return model, reference_name, locals_, notes + warnings
+
+
+def gadget_yaml_text(model, locals_, architecture):
+    """meta/gadget.yaml of the model's gadget: the local .snap, else the store revision on its channel."""
+    gadget = next(s for s in model["snaps"] if s.get("type") == "gadget")
+    local = next((item for item in locals_ if item["type"] == "gadget"), None)
+    if local:
+        return uc_image.run_checked(["unsquashfs", "-cat", local["path"], "meta/gadget.yaml"]).stdout, local["path"]
+    import tempfile
+    import urllib.request
+    channel = gadget.get("default-channel", "latest/stable")
+    request = urllib.request.Request(
+        f"https://api.snapcraft.io/v2/snaps/info/{gadget['name']}?fields=download,revision&architecture={architecture}",
+        headers={"Snap-Device-Series": "16", "User-Agent": "ubuntu-core-image-skill"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        info = json.load(response)
+    entry = next((e for e in info.get("channel-map", [])
+                  if e["channel"]["architecture"] == architecture and uc_model.channel_matches(channel, e["channel"])), None)
+    if not entry:
+        raise ValueError(f"gadget {gadget['name']} has no {channel} revision for {architecture}")
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp) / "gadget.snap"
+        with urllib.request.urlopen(entry["download"]["url"], timeout=120) as response:
+            target.write_bytes(response.read())
+        if hashlib.sha3_384(target.read_bytes()).hexdigest() != entry["download"].get("sha3-384"):
+            raise ValueError("downloaded gadget failed its sha3-384 check")
+        text = uc_image.run_checked(["unsquashfs", "-cat", str(target), "meta/gadget.yaml"]).stdout
+    return text, f"{gadget['name']} {channel} r{entry['revision']}"
+
+
+def check_seed(model, locals_, args):
+    """Refuse a model whose snaps will not fit the gadget's seed partition."""
+    sizes = {}
+    local_sizes = {item["name"]: Path(item["path"]).stat().st_size for item in locals_}
+    for snap in model["snaps"]:
+        if snap["name"] in local_sizes:
+            sizes[snap["name"]] = local_sizes[snap["name"]]
+            continue
+        try:
+            sizes[snap["name"]] = uc_model.lookup_snap(snap["name"], snap.get("default-channel"),
+                                                       model["architecture"], args.metadata).get("size")
+        except ValueError:
+            sizes[snap["name"]] = None
+    text, source = gadget_yaml_text(model, locals_, model["architecture"])
+    result = uc_image.seed_check(sizes, text)
+    result["gadget"] = source
+    return result
+
+
+def build_system_user(args, model):
+    """Unsigned system-user JSON for `snap sign`, and how it reaches the device."""
+    if not args.username or not args.email or not args.ssh_key:
+        raise ValueError("--system-user needs --username, --email and at least one --ssh-key (public key text)")
+    since, until = uc_system_user.default_window(days=args.user_valid_days)
+    payload = {
+        "type": "system-user",
+        "series": ["16"],
+        "models": [model["model"]],
+        "username": args.username,
+        "email": args.email,
+        "name": args.user_display_name or args.username,
+        "ssh-keys": [key.strip() for key in args.ssh_key],
+        "since": since,
+        "until": until,
+    }
+    report = uc_system_user.validate_system_user(payload)
+    if not report["ok"]:
+        raise ValueError("system user: " + "; ".join(report["errors"]))
+    # snapd seeds system users only for dangerous models (image/image_linux.go, seed/seed20.go);
+    # signed and secured models take the same assertion from a USB stick at first boot.
+    delivery = "seed" if model["grade"] == "dangerous" else "usb"
+    return payload, delivery, report["warnings"]
+
+
+def signing_guide(name, out_dir, user=None, account_id=None):
+    """Markdown with the exact commands the human runs: snap and snapcraft only. The agent never runs them.
+
+    Two steps, because the model timestamp must be later than the signing key:
+      A. no account ID yet: find or create the key, then `snapcraft whoami`; the user tells the agent the ID.
+      B. account ID filled in (with a fresh timestamp): one `snap sign` per file.
+    """
+    out = Path(out_dir)
+    model_json, model_out = out / f"{name}.json", out / f"{name}.model"
+    lines = [f"# Sign {name}", "",
+             "Run these yourself, in a terminal of your own. The agent never runs them and never",
+             "sees your key or passphrase.", ""]
+    key_section = [
+        "## Pick your signing key",
+        "",
+        "Use an existing key: any name listed by both commands below (on this machine and",
+        "registered to your account). Nothing to create.",
+        "",
+        "```bash",
+        "snap keys              # keys on this machine: name and SHA3-384",
+        "snapcraft keys         # keys registered to your account",
+        "```",
+        "",
+        "Only if no key is in both lists, create and register one:",
+        "",
+        "```bash",
+        "snap create-key <key-name>",
+        "snapcraft register-key <key-name>",
+        "```",
+        "",
+    ]
+    if not account_id:
+        return "\n".join(lines + key_section + [
+            "## Tell the agent your account ID",
+            "",
+            "```bash",
+            "snapcraft whoami       # the `id:` line",
+            "```",
+            "",
+            f"Give the agent that ID. It writes it, with a fresh timestamp, into `{model_json.name}`"
+            + (f" and `{name}.system-user.json`" if user else "")
+            + ", then gives you the `snap sign` commands.",
+            "",
+        ])
+    lines += key_section + [
+        "## Sign the model",
+        "",
+        "```bash",
+        f"snap sign -k <key-name> {shlex.quote(str(model_json))} > {shlex.quote(str(model_out))}",
+        "```",
+        "",
+    ]
+    if user:
+        user_json, user_out = out / f"{name}.system-user.json", out / f"{name}.system-user.assert"
+        where = ("built into the image (dangerous model)" if user["delivery"] == "seed" else
+                 "put on a USB stick as auto-import.assert at first boot (snapd seeds system users only for dangerous models)")
+        lines += [
+            "## Sign the system user",
+            "",
+            f"Signed with the same key; the account and account-key assertions are appended so the device",
+            f"can check the signature. The `{user['username']}` user will be {where}.",
+            "",
+            "```bash",
+            f"snap sign -k <key-name> {shlex.quote(str(user_json))} > {shlex.quote(str(user_out))}",
+            f"snap known --remote account account-id={account_id} >> {shlex.quote(str(user_out))}",
+            f"snap known --remote account-key public-key-sha3-384=<SHA3-384 of key-name from snap keys> >> {shlex.quote(str(user_out))}",
+            "```",
+            "",
+        ]
+    outputs = [f"`{model_out.name}`"] + ([f"`{name}.system-user.assert`"] if user else [])
+    lines += [
+        "## Hand back",
+        "",
+        f"Tell the agent {' and '.join(outputs)} {'exist' if user else 'exists'}. If you created a new key after",
+        "the agent filled in your account ID, tell it first: the timestamp must be refreshed.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--device", help="pc, arm64, pi, jetson, renesas-rz, kria, or a reference name such as ubuntu-core-24-amd64")
+    parser.add_argument("--reference-file", help="start from this model JSON or .model instead of a named reference")
+    parser.add_argument("--series", default="24", help="Ubuntu Core series (24 or 26)")
+    parser.add_argument("--name", required=True, help="model name, lowercase with hyphens")
+    parser.add_argument("--grade", choices=sorted(uc_model.GRADES), help="defaults to dangerous with local snaps, else signed")
+    parser.add_argument("--snap", action="append", default=[], metavar="NAME[@CHANNEL]", help="store snap to add")
+    parser.add_argument("--local-snap", action="append", default=[], metavar="PATH", help="local .snap to add (forces dangerous)")
+    parser.add_argument("--storage-safety", choices=sorted(uc_model.STORAGE_SAFETY))
+    parser.add_argument("--no-console-conf", action="store_true", help="drop console-conf (only allowed with --system-user)")
+    parser.add_argument("--system-user", action="store_true", help="also write a system-user assertion to sign")
+    parser.add_argument("--username", help="system user login name")
+    parser.add_argument("--email", help="system user email (required by the assertion)")
+    parser.add_argument("--user-display-name", help="system user display name")
+    parser.add_argument("--ssh-key", action="append", default=[], metavar="PUBKEY", help="OpenSSH public key line; repeatable")
+    parser.add_argument("--user-valid-days", type=int, default=365, help="system-user validity window")
+    parser.add_argument("--account-id", help="the signer's account ID from `snapcraft whoami`; written into the JSON with a fresh timestamp")
+    parser.add_argument("--skip-seed-check", action="store_true", help="do not compare snap sizes with the gadget's seed partition")
+    parser.add_argument("--metadata", help="local store metadata fixture instead of the store (tests)")
+    parser.add_argument("--offline", action="store_true", help="use only cached reference models")
+    parser.add_argument("--out-dir", help="defaults to ./uc-images/<name>")
+    parser.add_argument("--force", action="store_true", help="replace an existing <name>.json")
+    parser.add_argument("--json", action="store_true", help="print a machine-readable summary")
+    args = parser.parse_args(argv)
+    if not args.device and not args.reference_file:
+        parser.error("give --device or --reference-file")
+    if not uc_model.MODEL_NAME_RE.match(args.name) or len(args.name) > 40:
+        parser.error("--name must be 1-40 lowercase letters, digits and single hyphens")
+
+    out_dir = Path(args.out_dir or Path("uc-images") / args.name).expanduser().resolve()
+    work = out_dir / "work"
+    json_path = out_dir / f"{args.name}.json"
+    model_path = out_dir / f"{args.name}.model"
+    user_json_path = out_dir / f"{args.name}.system-user.json"
+    if json_path.exists() and not args.force:
+        print(f"new-model: {json_path} exists; pass --force to replace it", file=sys.stderr)
+        return 1
+    if not args.system_user and (args.username or args.ssh_key):
+        print("new-model: --username/--ssh-key given without --system-user", file=sys.stderr)
+        return 1
+    try:
+        model, reference_name, locals_, notes = build_model(args)
+        user = None
+        if args.system_user:
+            payload, delivery, user_warnings = build_system_user(args, model)
+            user = {"username": args.username, "delivery": delivery}
+            notes += user_warnings
+            if delivery == "usb":
+                notes.append(f"grade {model['grade']}: snapd will not import a system user from the image; "
+                             "it goes on a USB stick as auto-import.assert at first boot")
+    except (OSError, ValueError, KeyError, uc_image.ImageError) as exc:
+        print(f"new-model: {exc}", file=sys.stderr)
+        return 1
+
+    seed = None
+    if not args.skip_seed_check and not args.metadata:
+        try:
+            seed = check_seed(model, locals_, args)
+        except (OSError, ValueError, KeyError, StopIteration, uc_image.ImageError) as exc:
+            notes.append(f"seed size not checked: {exc}")
+        if seed and not seed["ok"]:
+            print(f"new-model: the snaps need about {seed['need_mib']} MiB of seed "
+                  f"({seed['snaps_mib']} MiB of snaps + boot files + 10%), but {seed['gadget']} has a "
+                  f"{seed['have_mib']} MiB {seed['partition']} partition.\n"
+                  f"  Change the gadget with the gadget-snap skill: set {seed['partition']} to "
+                  f"{seed['suggested_mib']}M (volume {seed['volume']}), pack it, then rerun with --local-snap <gadget.snap>.\n"
+                  f"  Or drop the largest snaps and install them after first boot.", file=sys.stderr)
+            return 3
+        if seed:
+            notes.append(f"seed: {seed['snaps_mib']} MiB of snaps, ~{seed['need_mib']} MiB needed, "
+                         f"{seed['have_mib']} MiB {seed['partition']} in {seed['gadget']}")
+
+    if args.account_id:
+        if not ACCOUNT_ID_RE.match(args.account_id):
+            print("new-model: --account-id should be the id from `snapcraft whoami`", file=sys.stderr)
+            return 1
+        # The user supplies it; it is public in every signed model. Signing is then a plain `snap sign`.
+        model = {"type": model["type"], "authority-id": args.account_id, "brand-id": args.account_id,
+                 **{k: v for k, v in model.items() if k != "type"}}
+        if user:
+            payload = {"type": payload["type"], "authority-id": args.account_id, "brand-id": args.account_id,
+                       **{k: v for k, v in payload.items() if k != "type"}}
+
+    work.mkdir(parents=True, exist_ok=True)
+    json_path.write_text(json.dumps(model, indent=2) + "\n", encoding="utf-8")
+    if user:
+        user_json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    elif user_json_path.exists():
+        user_json_path.unlink()
+    state = {
+        "model_name": args.name,
+        "reference": reference_name,
+        "architecture": model["architecture"],
+        "base": model["base"],
+        "grade": model["grade"],
+        "json": str(json_path),
+        "model": str(model_path),
+        "json_sha256": sha256(json_path),
+        "local_snaps": locals_,
+        "system_user": ({"json": str(user_json_path), "assert": str(out_dir / f"{args.name}.system-user.assert"),
+                         "json_sha256": sha256(user_json_path), **user} if user else None),
+        "console_conf": any(s.get("name") == "console-conf" for s in model["snaps"]),
+        "notes": notes,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    (work / "pipeline.json").write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    signing_path = work / "SIGNING.md"
+    signing_path.write_text(signing_guide(args.name, out_dir, user, args.account_id), encoding="utf-8")
+
+    summary = {"out_dir": str(out_dir), "json": str(json_path), "expected_model": str(model_path),
+               "system_user_json": str(user_json_path) if user else None,
+               "system_user_delivery": user["delivery"] if user else None,
+               "signing_instructions": str(signing_path), "grade": model["grade"],
+               "ready_to_sign": bool(args.account_id),
+               "architecture": model["architecture"], "reference": reference_name,
+               "console_conf": state["console_conf"],
+               "seed": seed,
+               "snaps": [{k: s[k] for k in ("name", "type", "default-channel") if k in s} for s in model["snaps"]],
+               "local_snaps": [item["path"] for item in locals_], "notes": notes}
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print(f"model:   {json_path}")
+        print(f"grade:   {model['grade']}   arch: {model['architecture']}   base: {model['base']}   from: {reference_name}")
+        for snap in model["snaps"]:
+            source = "local" if "id" not in snap else snap.get("default-channel", "")
+            print(f"  {snap['type']:7} {snap['name']:24} {source}")
+        login = (f"system user '{args.username}' ({user['delivery']})" if user else "") + \
+                (" + console-conf" if state["console_conf"] and user else ("console-conf" if state["console_conf"] else ""))
+        print(f"login:   {login}")
+        if user:
+            print(f"user:    {user_json_path}")
+        for note in notes:
+            print(f"note:    {note}")
+        print(f"sign:    {signing_path}" + ("" if args.account_id else "  (step 1: key + account ID)"))
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())

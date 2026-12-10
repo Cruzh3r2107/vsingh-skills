@@ -1,0 +1,624 @@
+#!/usr/bin/env python3
+"""Build and boot-test an Ubuntu Core image in throwaway LXD VMs.
+
+Takes the workspace written by `new-model` after the human signed the model:
+
+  1. check that <name>.model is signed and matches <name>.json header for header
+  2. build the image in a fresh Ubuntu 24.04 LXD VM with ubuntu-image and imagecraft installed
+  3. pull the image back to the host (sparse) and inspect it offline
+  4. boot it in a second LXD VM and watch the serial console through install and run mode
+  5. delete both VMs and the imported LXD image, and confirm nothing is left
+  6. write <name>.report.json and <name>.report.md next to the .json, .model and .img
+
+Only instances and images carrying the `user.ubuntu-core-image` key and a `uc-`
+name are ever deleted.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import uc_image
+import uc_lxd
+import uc_model
+import uc_system_user
+import uc_validate
+
+IGNORED_ON_COMPARE = {"authority-id", "brand-id", "sign-key-sha3-384", "timestamp", "revision", "body-length"}
+UEFI_GADGETS = {"pc"}
+# Store/CDN hiccups seen while ubuntu-image downloads snaps; worth a retry, unlike real build errors.
+TRANSIENT_RE = re.compile(r'Error preparing image: (Get|Post) "https://|connection reset|i/o timeout|TLS handshake timeout|'
+                          r'temporary failure in name resolution|unexpected EOF', re.I)
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def normalize(model):
+    result = {}
+    for key, value in model.items():
+        if key in IGNORED_ON_COMPARE:
+            continue
+        result[key] = str(value) if key == "series" else value
+    return result
+
+
+def check_signed_model(model_path, json_path=None):
+    """Structural checks on the signed model; returns (model, checks). Brand IDs are not reported."""
+    text = Path(model_path).read_text(encoding="utf-8")
+    checks = []
+
+    def add(name, ok, detail):
+        checks.append({"name": name, "status": "passed" if ok else "failed", "detail": detail})
+
+    head, sep, signature = text.partition("\n\n")
+    model = uc_model.load_model(model_path)
+    add("assertion-type", model.get("type") == "model", "type: model" if model.get("type") == "model" else f"type: {model.get('type')}")
+    add("signature-present", bool(sep and signature.strip()) and bool(model.get("sign-key-sha3-384")),
+        "signature block and sign-key-sha3-384 present" if signature.strip() else "no signature block; was the model signed?")
+    same = bool(model.get("authority-id")) and model.get("authority-id") == model.get("brand-id")
+    add("self-signed-brand", same, "authority-id equals brand-id (value withheld)" if same else "authority-id and brand-id differ or are missing")
+    result = uc_model.validate_model(model, require_identity=True)
+    add("model-schema", result["ok"], "; ".join(result["errors"]) or "valid")
+    if json_path:
+        changes = uc_model.diff_models(normalize(uc_model.load_model(json_path)), normalize(model))
+        add("matches-request", not changes,
+            "signed model matches the unsigned JSON" if not changes else json.dumps(changes)[:800])
+    return model, checks
+
+
+USER_FIELDS = ("username", "email", "name", "models", "ssh-keys", "since", "until")
+
+
+def normalize_chain(text):
+    """Re-join an assertion stream built with `>>` so exactly one blank line separates assertions.
+
+    `snap sign ... > f` then `snap known ... >> f` can leave no blank line between one
+    assertion's signature and the next `type:` header; every assertion starts with `type:`.
+    """
+    chunks = [chunk.strip() for chunk in re.split(r"(?m)^(?=type: )", text) if chunk.strip()]
+    joined = "\n\n".join(chunks) + "\n"
+    uc_system_user.split_chain(joined)  # raises if a signature block is missing
+    return joined
+
+
+def check_system_user(assert_path, json_path, model):
+    """Checks on the signed system-user chain; returns (normalized_text, user_headers, checks)."""
+    checks = []
+
+    def add(name, ok, detail):
+        checks.append({"name": name, "status": "passed" if ok else "failed", "detail": detail})
+
+    text = Path(assert_path).read_text(encoding="utf-8")
+    try:
+        normalized = normalize_chain(text)
+    except uc_system_user.SystemUserError as exc:
+        add("user-chain", False, str(exc))
+        return None, {}, checks
+    result = uc_system_user.verify_chain(normalized, expected_models=[model.get("model")])
+    add("user-chain", result["ok"], "; ".join(result["errors"]) or "system-user, account, account-key; all signed")
+    user = result["assertions"][0]["headers"] if result["assertions"] else {}
+    same = bool(user.get("brand-id")) and user.get("brand-id") == model.get("brand-id")
+    add("user-brand", same, "signed by the model's brand (value withheld)" if same else "brand differs from the model's brand")
+    add("user-no-password", "password" not in user, "public-key login only" if "password" not in user else
+        "has a password header; snapd refuses to seed it")
+    if json_path and Path(json_path).is_file():
+        wanted = json.loads(Path(json_path).read_text())
+
+        def norm(value):
+            return [str(v) for v in value] if isinstance(value, list) else (str(value) if value is not None else None)
+
+        diffs = [field for field in USER_FIELDS if norm(wanted.get(field)) != norm(user.get(field))]
+        add("user-matches-request", not diffs, "matches the unsigned JSON" if not diffs else "differs in " + ", ".join(diffs))
+    return normalized, user, checks
+
+
+def seed_system_files(image):
+    """Names under systems/<label>/ on the seed partition, keyed by label."""
+    code, out, _ = uc_validate.run(["sfdisk", "-d", str(image)])
+    found = {}
+    for partition in uc_validate.parse_sfdisk(out) if code == 0 else []:
+        target = f"{image}@@{partition['start_sector'] * 512}"
+        code, listing, _ = uc_validate.run(["mdir", "-b", "-i", target, "::/systems"])
+        if code != 0:
+            continue
+        for line in listing.splitlines():
+            label = line.rstrip("/").split("/")[-1]
+            if not label or label in {".", ".."}:
+                continue
+            code, files, _ = uc_validate.run(["mdir", "-b", "-i", target, f"::/systems/{label}"])
+            found[label] = [f.rstrip("/").split("/")[-1] for f in files.splitlines() if f.strip()]
+    return found
+
+
+def disk_need_gib(model, local_snaps):
+    local = sum(Path(item["path"]).stat().st_size for item in local_snaps) / (1024 ** 3)
+    # builder VM (~5 GiB used) + sparse image on host (~1-2 GiB) + test VM disk (~3 GiB) + headroom
+    return int(10 + 2 * local)
+
+
+class Pipeline:
+    def __init__(self, args):
+        self.args = args
+        self.workdir = Path(args.workdir).expanduser().resolve()
+        self.work = self.workdir / "work"
+        self.work.mkdir(exist_ok=True)
+        state_path = self.work / "pipeline.json"
+        if not state_path.is_file():
+            state_path = self.workdir / "pipeline.json"  # workspaces from before work/ existed
+        self.state = json.loads(state_path.read_text()) if state_path.is_file() else {}
+        name = args.name or self.state.get("model_name")
+        if not name:
+            jsons = sorted(p for p in self.workdir.glob("*.json") if not p.name.endswith((".report.json",)) and p.name not in {"pipeline.json", "build-record.json"})
+            if len(jsons) != 1:
+                raise SystemExit("image-pipeline: cannot tell which model to build; pass --name")
+            name = jsons[0].stem
+        self.name = name
+        self.json_path = self.workdir / f"{name}.json"
+        self.model_path = Path(args.model).resolve() if args.model else self.workdir / f"{name}.model"
+        self.image_path = self.workdir / f"{name}.img"
+        self.log_path = self.work / "build.log"
+        self.serial_path = self.work / "serial.log"
+        user_state = self.state.get("system_user") or {}
+        self.user_assert = Path(user_state.get("assert") or self.workdir / f"{name}.system-user.assert")
+        self.user_json = Path(user_state.get("json") or self.workdir / f"{name}.system-user.json")
+        self.user_expected = bool(user_state) or self.user_json.is_file()
+        self.seed_user = None
+        self.report = {
+            "model_name": name,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "files": {},
+            "checks": [],
+            "skipped": [],
+            "lxd": {"created": [], "cleanup": None},
+        }
+        self.created = []
+        self.images = []
+        self.builder_vm = None
+
+    # -- report helpers ----------------------------------------------------
+    def check(self, phase, name, ok, detail):
+        self.report["checks"].append({"phase": phase, "name": name, "status": "passed" if ok else "failed", "detail": detail})
+        print(f"{'PASS' if ok else 'FAIL':5} {phase}/{name}: {detail}", flush=True)
+        return ok
+
+    def skip(self, phase, name, reason):
+        self.report["skipped"].append({"phase": phase, "name": name, "reason": reason})
+        print(f"SKIP  {phase}/{name}: {reason}", flush=True)
+
+    # -- phases ------------------------------------------------------------
+    def verify(self):
+        if not self.model_path.is_file():
+            raise uc_lxd.LxdError(f"{self.model_path} not found; sign the model first (see SIGNING.md)")
+        model, checks = check_signed_model(self.model_path, self.json_path if self.json_path.is_file() else None)
+        for item in checks:
+            self.check("verify", item["name"], item["status"] == "passed", item["detail"])
+        if any(item["status"] == "failed" for item in checks):
+            raise uc_lxd.LxdError("signed model failed verification; not building")
+        self.model = model
+        self.local_snaps = self.state.get("local_snaps", [])
+        for extra in self.args.local_snap:
+            meta = uc_image.local_snap_metadata(extra)
+            self.local_snaps.append({"name": meta["name"], "type": meta["type"], "path": str(Path(extra).resolve()), "sha256": sha256(extra)})
+        if self.local_snaps and model.get("grade") != "dangerous":
+            raise uc_lxd.LxdError(f"local snaps need a dangerous model; this one is {model.get('grade')}")
+        for item in self.local_snaps:
+            path = Path(item["path"])
+            if not path.is_file():
+                raise uc_lxd.LxdError(f"local snap missing: {path}")
+            if item.get("sha256") and sha256(path) != item["sha256"]:
+                raise uc_lxd.LxdError(f"local snap changed since the model was written: {path}")
+        self.check("verify", "local-snaps", True, f"{len(self.local_snaps)} local snap(s), grade {model.get('grade')}")
+        self.verify_user()
+
+    def verify_user(self):
+        model = self.model
+        has_console_conf = any(s.get("name") == "console-conf" for s in model.get("snaps", []))
+        if self.user_expected and not self.user_assert.is_file():
+            raise uc_lxd.LxdError(f"{self.user_assert} not found; sign the system user first (see work/SIGNING.md)")
+        self.user_delivery = None
+        if self.user_assert.is_file():
+            normalized, user, checks = check_system_user(self.user_assert, self.user_json, model)
+            for item in checks:
+                self.check("verify", item["name"], item["status"] == "passed", item["detail"])
+            if any(item["status"] == "failed" for item in checks):
+                raise uc_lxd.LxdError("system-user assertion failed verification; not building")
+            self.username = user.get("username")
+            if model.get("grade") == "dangerous":
+                self.user_delivery = "seed"
+                self.seed_user = self.work / "auto-import.assert"
+                self.seed_user.write_text(normalized, encoding="utf-8")
+            else:
+                self.user_delivery = "usb"
+                usb = self.work / "auto-import.assert"
+                usb.write_text(normalized, encoding="utf-8")
+                self.report["files"]["usb_auto_import"] = str(usb)
+            self.report["system_user"] = {"username": self.username, "delivery": self.user_delivery,
+                                          "assertion": str(self.user_assert)}
+        if has_console_conf:
+            path = "console-conf" + (f" and system user '{self.username}' ({self.user_delivery})" if self.user_delivery else "")
+        elif self.user_delivery == "seed":
+            path = f"system user '{self.username}' seeded in the image"
+        elif self.user_delivery == "usb":
+            path = f"system user '{self.username}' from USB only: the device is unreachable without the stick"
+        else:
+            path = None
+        self.check("verify", "login-path", path is not None,
+                   path or "no console-conf and no system user: nobody could ever log in; add console-conf or a system user")
+        if path is None:
+            raise uc_lxd.LxdError("model has no login path")
+
+    def preflight(self):
+        uc_lxd.preflight()
+        if self.image_path.exists() and not self.args.force:
+            raise uc_lxd.LxdError(f"{self.image_path} exists; pass --force to replace it")
+        space = uc_lxd.check_space(self.workdir, self.args.min_free_gib or disk_need_gib(self.model, self.local_snaps), self.args.pool)
+        self.report["disk"] = space
+        self.check("preflight", "disk-space", True, json.dumps(space))
+
+    def build(self):
+        builder = self.args.builder
+        self.log_path.write_text(f"# build {self.name} with {builder}\n", encoding="utf-8")
+        started_vm = time.time()
+        print(f"...   build: starting builder VM {uc_lxd.PERSISTENT_BUILDER} (first run creates it: ~5 min)", flush=True)
+        name, tools, created = uc_lxd.ensure_builder({builder}, self.log_path, cpus=self.args.cpus,
+                                                     memory=self.args.memory, disk=self.args.builder_disk,
+                                                     fresh=self.args.fresh_builder)
+        self.builder_vm = name
+        self.report["builder"] = {"tool": builder, "instance": name, "image": uc_lxd.BUILDER_IMAGE,
+                                  "tools": tools, "created_now": created,
+                                  "ready_seconds": round(time.time() - started_vm)}
+        uc_lxd.push(name, self.model_path, f"/root/build/{self.name}.model")
+        remote_snaps = []
+        for item in self.local_snaps:
+            remote = f"/root/build/snaps/{Path(item['path']).name}"
+            uc_lxd.push(name, item["path"], remote)
+            remote_snaps.append(remote)
+        started = time.time()
+        print(f"...   build: running {builder}", flush=True)
+        if builder == "ubuntu-image":
+            assertions = []
+            if self.seed_user:
+                uc_lxd.push(name, self.seed_user, "/root/build/auto-import.assert")
+                assertions.append("/root/build/auto-import.assert")
+            command = uc_image.ubuntu_image_command(
+                f"/root/build/{self.name}.model", output_dir="/root/build/out", snaps=remote_snaps,
+                assertions=assertions, image_size=self.args.image_size)
+            for attempt in range(1, 4):
+                proc = uc_lxd.vm_exec(name, "rm -rf /root/build/out/* && " + " ".join(shlex.quote(c) for c in command),
+                                      timeout=self.args.build_timeout, log=self.log_path, check=False)
+                if proc.returncode == 0 or not TRANSIENT_RE.search(proc.stdout + proc.stderr) or attempt == 3:
+                    break
+                print(f"...   build: store download failed, retrying ({attempt}/2)", flush=True)
+                time.sleep(15 * attempt)
+            remote_dir = "/root/build/out"
+        else:
+            command = self.imagecraft_project(name, remote_snaps)
+            proc = uc_lxd.vm_exec(name, "cd /root/build/project && " + " ".join(command), timeout=self.args.build_timeout,
+                                  log=self.log_path, check=False)
+            remote_dir = "/root/build/project"
+        self.report["builder"]["command"] = command
+        self.report["builder"]["duration_seconds"] = round(time.time() - started)
+        if not self.check("build", builder, proc.returncode == 0, f"exit {proc.returncode}; log {self.log_path}"):
+            tail = "\n".join((proc.stdout + proc.stderr).strip().splitlines()[-20:])
+            raise uc_lxd.LxdError(f"{builder} failed:\n{tail}")
+        found = uc_lxd.vm_exec(name, f"ls -1 {remote_dir}/*.img", log=self.log_path, check=False).stdout.split()
+        if not found:
+            raise uc_lxd.LxdError("build finished but produced no .img")
+        if len(found) > 1:
+            print(f"note: several images built ({', '.join(found)}); using the first", flush=True)
+        print("...   build: copying the image to the host", flush=True)
+        pulled = uc_lxd.sparse_tar_pull(name, found[0], self.workdir, log=self.log_path)
+        if self.image_path.exists():
+            self.image_path.unlink()
+        pulled.rename(self.image_path)
+        uc_lxd.stop_builder(name)  # kept for the next build; `lxd-cleanup --delete --include-builder` removes it
+        self.report["files"]["image"] = str(self.image_path)
+        self.report["image"] = {"size_bytes": self.image_path.stat().st_size, "sha256": sha256(self.image_path),
+                                "built_from": found[0]}
+        record = uc_image.build_record(self.model_path, command, self.image_path,
+                                       snap_manifest=[{k: s[k] for k in ("name", "type", "id", "default-channel") if k in s}
+                                                      for s in self.model.get("snaps", [])] + self.local_snaps,
+                                       extra={"builder": builder, "builder_vm": name, "builder_tools": tools})
+        # build_record reads host tool versions; the build ran in the VM, so record those instead.
+        record["tool_versions"] = tools
+        (self.work / "build-record.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+        self.report["files"]["build_record"] = str(self.work / "build-record.json")
+        self.report["files"]["build_log"] = str(self.log_path)
+
+    def imagecraft_project(self, vm, remote_snaps):
+        """Generate imagecraft.yaml from the gadget inside the builder VM."""
+        gadget = next(s for s in self.model["snaps"] if s.get("type") == "gadget")
+        arch = self.model["architecture"]
+        local = next((item for item in self.local_snaps if item["type"] == "gadget"), None)
+        if local:
+            gadget_file = f"/root/build/snaps/{Path(local['path']).name}"
+        else:
+            channel = gadget.get("default-channel", "latest/stable")
+            uc_lxd.vm_exec(vm, f"cd /root/build && UBUNTU_STORE_ARCH={arch} snap download {shlex.quote(gadget['name'])} "
+                               f"--channel={shlex.quote(channel)} --basename=gadget", timeout=900, log=self.log_path)
+            gadget_file = "/root/build/gadget.snap"
+        gadget_yaml = uc_lxd.vm_exec(vm, f"unsquashfs -cat {gadget_file} meta/gadget.yaml", log=self.log_path).stdout
+        project = uc_image.scaffold(self.name, "1", self.model_path, gadget_yaml, [arch],
+                                    seed_snaps=remote_snaps, channel=None)
+        project["platforms"] = {arch: {"build-on": [uc_lxd.HOST_ARCH], "build-for": [arch]}}
+        import yaml
+        tmp = self.work / "imagecraft.yaml"
+        tmp.write_text(yaml.safe_dump(project, sort_keys=False))
+        uc_lxd.vm_exec(vm, "mkdir -p /root/build/project", log=self.log_path)
+        uc_lxd.push(vm, tmp, "/root/build/project/imagecraft.yaml")
+        uc_lxd.push(vm, self.model_path, "/root/build/project/model.assertion")
+        if self.seed_user:
+            uc_lxd.push(vm, self.seed_user, "/root/build/project/auto-import.assert")
+            project["parts"]["uc-prepare"]["uc-prepare-assertions"] = ["auto-import.assert"]
+            tmp.write_text(yaml.safe_dump(project, sort_keys=False))
+            uc_lxd.push(vm, tmp, "/root/build/project/imagecraft.yaml")
+        self.report["files"]["imagecraft_yaml"] = str(tmp)
+        return ["imagecraft", "pack", "--verbosity=brief"]
+
+    def inspect(self):
+        result = uc_validate.inspect_image(self.image_path, self.model).result()
+        seeded = {}
+        for item in result.get("checks", []):
+            if item["name"] == "snap-revisions" and item["status"] == "pass":
+                seeded = json.loads(item.get("detail") or "{}")
+        if self.user_delivery == "seed":
+            systems = seed_system_files(self.image_path)
+            hits = [label for label, files in systems.items() if "auto-import.assert" in files]
+            self.check("inspect", "system-user-seeded", bool(hits),
+                       f"systems/{hits[0]}/auto-import.assert" if hits else f"not in any recovery system: {systems}")
+        for local in self.local_snaps:
+            revision = seeded.get(local["name"])
+            self.check("inspect", f"local-snap-{local['name']}", revision is not None,
+                       f"seeded (revision {revision})" if revision is not None else "not found in the seed")
+        for item in result.get("checks", []):
+            if item["status"] == "skipped":
+                self.skip("inspect", item["name"], item.get("detail", ""))
+            else:
+                self.check("inspect", item["name"], item["status"] == "pass", item.get("detail", ""))
+
+    def boot(self):
+        arch = self.model["architecture"]
+        gadget = next(s["name"] for s in self.model["snaps"] if s.get("type") == "gadget")
+        if self.args.skip_boot:
+            self.skip("boot", "lxd-boot", "--skip-boot given")
+            return
+        if not uc_lxd.host_can_boot(arch):
+            self.skip("boot", "lxd-boot", f"host is {uc_lxd.HOST_ARCH}; a {arch} image needs matching hardware (see hardware-handoff)")
+            return
+        if gadget not in UEFI_GADGETS and not self.args.force_boot:
+            self.skip("boot", "lxd-boot", f"gadget '{gadget}' is not known to boot under UEFI in a VM; pass --force-boot to try")
+            return
+        alias = uc_lxd.new_name("img", self.name)
+        name = uc_lxd.new_name("test", self.name)
+        print(f"...   boot: importing image as {alias}", flush=True)
+        fingerprint = uc_lxd.import_test_image(self.image_path, alias, arch, self.work / ".lxd-import")
+        self.images.append(fingerprint)
+        print(f"...   boot: starting test VM {name} (secure boot {'on' if not self.args.no_secureboot else 'off'})", flush=True)
+        uc_lxd.launch_test_vm(name, alias, secureboot=not self.args.no_secureboot, tpm=self.args.tpm)
+        self.created.append(name)
+        self.report["lxd"]["created"].append(name)
+        result = uc_lxd.wait_for_boot(name, timeout=self.args.boot_timeout, serial_log=self.serial_path,
+                                      quiet=self.args.console_quiet)
+        self.report["files"]["serial_log"] = str(self.serial_path)
+        markers = result["markers"]
+        self.check("boot", "no-failure-markers", not result["failures"], ", ".join(result["failures"]) or "none")
+        if result["failures"]:
+            for marker, seen in markers.items():
+                self.check("boot", marker, seen, "seen on serial console" if seen else "not seen before failure")
+            print(result["tail"], flush=True)
+            return
+        self.check("boot", "install-mode", markers["install-mode"],
+                   "seen on serial console" if markers["install-mode"] else "not seen on serial console")
+        if result["ready"]:
+            self.check("boot", "run-mode", True, "seen on serial console")
+            self.check("boot", "ready", True, "login or console-conf prompt in the run-mode boot")
+            self.post_boot(name)
+            return
+        # Some kernels (UC26 aws-kernel) stop writing to the serial console early in install
+        # mode. Decide from the disk: modeenv says run mode, state.json says seeded.
+        why = ("console went quiet after install mode" if result.get("quiet") else "timed out waiting on the console")
+        print(f"...   boot: {why}; checking run mode on the booted disk instead", flush=True)
+        self.post_boot(name, console_note=why)
+
+    def post_boot(self, vm, console_note=None):
+        """Read the booted system's ubuntu-data partition from an LXD export: no shell needed."""
+        if self.args.no_post_boot:
+            self.skip("post-boot", "disk-read", "--no-post-boot given")
+            return
+        if self.args.tpm:
+            self.skip("post-boot", "disk-read", "ubuntu-data is encrypted with the vTPM; it cannot be read offline")
+            return
+        print(f"...   post-boot: letting first-boot seeding finish ({self.args.settle}s), then exporting {vm}", flush=True)
+        time.sleep(self.args.settle)
+        scratch = self.work / ".post-boot"
+        try:
+            disk = uc_lxd.export_disk(vm, scratch)
+            data = uc_lxd.extract_partition(disk, "ubuntu-data", scratch / "ubuntu-data.img")
+            disk.unlink(missing_ok=True)
+            if data is None:
+                self.check("post-boot", "ubuntu-data", False, "no ubuntu-data partition on the booted disk; install mode did not finish")
+                if console_note:
+                    self.check("boot", "run-mode", False, f"{console_note}; install did not finish")
+                return
+            if console_note:
+                modeenv = uc_lxd.debugfs_cat(data, "/system-data/var/lib/snapd/modeenv")
+                run = "mode=run" in modeenv
+                self.check("boot", "run-mode", run,
+                           f"{console_note}; confirmed from disk: modeenv mode=run" if run else
+                           f"{console_note}; disk has no run-mode modeenv")
+                self.skip("boot", "ready", "login prompt not visible on this serial console; "
+                          "run mode and seeding are checked on the disk instead")
+            state = uc_lxd.debugfs_cat(data, "/system-data/var/lib/snapd/state.json")
+            seeded = '"seeded":true' in state.replace(" ", "")
+            self.check("post-boot", "seeded", seeded,
+                       "snapd finished first-boot seeding" if seeded else
+                       f"snapd had not finished seeding after {self.args.settle}s; retry with a longer --settle")
+            installed = {}
+            for entry in uc_lxd.debugfs_ls(data, "/system-data/var/lib/snapd/snaps"):
+                match = re.match(r"([^_]+)_(x?\d+)\.snap$", entry)
+                if match:
+                    installed[match.group(1)] = match.group(2)
+            self.report["installed_snaps"] = installed
+            wanted = [s["name"] for s in self.model.get("snaps", []) if s.get("presence") != "optional"]
+            wanted += [item["name"] for item in self.local_snaps]
+            missing = [snap for snap in wanted if snap not in installed]
+            self.check("post-boot", "snaps-installed", not missing,
+                       json.dumps(installed, sort_keys=True) if not missing else "missing " + ", ".join(missing))
+            if self.user_delivery == "seed":
+                passwd = uc_lxd.debugfs_cat(data, "/system-data/var/lib/extrausers/passwd")
+                users = [line.split(":")[0] for line in passwd.splitlines() if line.strip()]
+                ok = self.username in users
+                self.check("post-boot", "system-user-created", ok,
+                           f"'{self.username}' is in extrausers/passwd" if ok else f"'{self.username}' not created; found {users or 'no users'}")
+            elif self.user_delivery == "usb":
+                self.skip("post-boot", "system-user-created", "user arrives by USB stick on the real device; not part of the image")
+            self.skip("post-boot", "services-and-denials",
+                      "service state and AppArmor denials need a running shell; Ubuntu Core has no LXD agent and this workspace allows lxc exec only")
+        except (uc_lxd.LxdError, OSError, subprocess.SubprocessError) as exc:
+            self.check("post-boot", "disk-read", False, str(exc))
+            if console_note:
+                self.check("boot", "run-mode", False, f"{console_note}; disk could not be read: {exc}")
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+    def cleanup(self):
+        if self.builder_vm:
+            uc_lxd.stop_builder(self.builder_vm)
+        removed = {"instances": [], "images": [], "errors": []}
+        if self.args.keep_vms:
+            self.skip("cleanup", "lxd", "--keep-vms given; delete later with scripts/lxd-cleanup")
+            self.report["lxd"]["cleanup"] = {"kept": list(self.created)}
+            return
+        for name in list(self.created):
+            try:
+                uc_lxd.delete_instance(name)
+                removed["instances"].append(name)
+                self.created.remove(name)
+            except uc_lxd.LxdError as exc:
+                removed["errors"].append(str(exc))
+        for fingerprint in list(self.images):
+            try:
+                uc_lxd.delete_image(fingerprint)
+                removed["images"].append(fingerprint)
+            except uc_lxd.LxdError as exc:
+                removed["errors"].append(str(exc))
+        shutil.rmtree(self.work / ".lxd-import", ignore_errors=True)
+        mine = set(self.report["lxd"]["created"])
+        leftover = [item["name"] for item in uc_lxd.list_owned() if item["name"] in mine]
+        leftover_images = [img for img in uc_lxd.list_owned_images() if img["fingerprint"] in self.images]
+        removed["remaining"] = leftover + [img["fingerprint"] for img in leftover_images]
+        self.report["lxd"]["cleanup"] = removed
+        self.check("cleanup", "lxd", not leftover and not leftover_images and not removed["errors"],
+                   f"deleted {len(removed['instances'])} VM(s), {len(removed['images'])} image(s); remaining: {removed['remaining'] or 'none'}")
+
+    def write_report(self, error=None):
+        self.report["finished_at"] = datetime.now(timezone.utc).isoformat()
+        self.report["files"].update({"json": str(self.json_path), "model": str(self.model_path)})
+        if self.user_assert.is_file():
+            self.report["files"]["system_user_assert"] = str(self.user_assert)
+        if not self.image_path.exists():
+            self.report["files"].pop("image", None)
+        failed = [c for c in self.report["checks"] if c["status"] == "failed"]
+        self.report["status"] = "failed" if error or failed else "passed"
+        if error:
+            self.report["error"] = str(error)
+        json_report = self.work / f"{self.name}.report.json"
+        md_report = self.work / f"{self.name}.report.md"
+        self.report["files"]["report_json"] = str(json_report)
+        self.report["files"]["report_md"] = str(md_report)
+        json_report.write_text(json.dumps(self.report, indent=2) + "\n", encoding="utf-8")
+        lines = [f"# {self.name}: {self.report['status'].upper()}", ""]
+        if error:
+            lines += [f"Stopped: {error}", ""]
+        lines += ["| Phase | Check | Result | Detail |", "| --- | --- | --- | --- |"]
+        for c in self.report["checks"]:
+            lines.append(f"| {c['phase']} | {c['name']} | {c['status']} | {str(c['detail'])[:160].replace('|', '/')} |")
+        for s in self.report["skipped"]:
+            lines.append(f"| {s['phase']} | {s['name']} | skipped | {s['reason']} |")
+        lines += ["", "## Files", ""] + [f"- {k}: `{v}`" for k, v in self.report["files"].items()]
+        md_report.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return json_report
+
+    def run(self):
+        error = None
+        try:
+            self.verify()
+            self.preflight()
+            self.build()
+            self.inspect()
+            print(f"IMAGE READY  {self.image_path}  (offline checks above; boot test next, ~6 min)", flush=True)
+            self.boot()
+        except (uc_lxd.LxdError, uc_image.ImageError, OSError, ValueError) as exc:
+            error = exc
+            print(f"image-pipeline: {exc}", file=sys.stderr, flush=True)
+        except KeyboardInterrupt:
+            error = "interrupted"
+        finally:
+            try:
+                self.cleanup()
+            except uc_lxd.LxdError as exc:
+                print(f"image-pipeline: cleanup failed: {exc}", file=sys.stderr)
+            path = self.write_report(error)
+        print()
+        print(f"status: {self.report['status']}")
+        files = self.report["files"]
+        print("deliverables:")
+        for key in ("json", "model", "image", "system_user_assert"):
+            if key in files:
+                print(f"  {files[key]}")
+        if (self.report.get("system_user") or {}).get("delivery") == "usb":
+            print(f"  copy {files.get('usb_auto_import')} to the root of a FAT32/ext4 USB stick and insert it at first boot")
+        print(f"details:  {files.get('report_md')}  (logs, records and serial console in {self.work})")
+        return 0 if self.report["status"] == "passed" else 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("workdir", help="workspace written by new-model (holds <name>.json and the signed <name>.model)")
+    parser.add_argument("--name", help="model name when the workspace holds more than one")
+    parser.add_argument("--model", help="signed model path, if not <workdir>/<name>.model")
+    parser.add_argument("--local-snap", action="append", default=[], help="extra local .snap (dangerous models only)")
+    parser.add_argument("--builder", choices=["ubuntu-image", "imagecraft"], default="ubuntu-image")
+    parser.add_argument("--image-size", help="ubuntu-image --image-size, e.g. 8G")
+    parser.add_argument("--cpus", type=int, default=4)
+    parser.add_argument("--memory", default="8GiB")
+    parser.add_argument("--builder-disk", default="30GiB")
+    parser.add_argument("--pool", default="default", help="LXD storage pool to check for free space")
+    parser.add_argument("--min-free-gib", type=int, help="override the free-space requirement")
+    parser.add_argument("--build-timeout", type=int, default=3600)
+    parser.add_argument("--boot-timeout", type=int, default=900)
+    parser.add_argument("--skip-boot", action="store_true")
+    parser.add_argument("--force-boot", action="store_true", help="boot-test a non-pc gadget anyway")
+    parser.add_argument("--no-secureboot", action="store_true")
+    parser.add_argument("--tpm", action="store_true", help="add a vTPM so install mode can encrypt")
+    parser.add_argument("--keep-vms", action="store_true", help="leave the test VM for debugging")
+    parser.add_argument("--fresh-builder", action="store_true", help="recreate the reusable builder VM")
+    parser.add_argument("--settle", type=int, default=90, help="seconds to let first-boot seeding finish before reading the disk")
+    parser.add_argument("--no-post-boot", action="store_true", help="skip reading the booted disk")
+    parser.add_argument("--console-quiet", type=int, default=60,
+                        help="after install mode, stop watching a console silent this many seconds and check the disk")
+    parser.add_argument("--force", action="store_true", help="replace an existing <name>.img")
+    args = parser.parse_args(argv)
+    return Pipeline(args).run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

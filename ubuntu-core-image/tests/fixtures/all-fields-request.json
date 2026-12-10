@@ -1,0 +1,74 @@
+{
+  "type": "model",
+  "series": "16",
+  "profile": "test-profile",
+  "model": "test-model",
+  "architecture": "arm64",
+  "base": "core24",
+  "grade": "secured",
+  "system-user-authority": [
+    "test-account"
+  ],
+  "validation-sets": [
+    {
+      "name": "canonical",
+      "mode": "monitor",
+      "sequence": 2
+    }
+  ],
+  "storage-safety": "prefer-encrypted",
+  "serial-authority": [
+    "test-account"
+  ],
+  "timestamp": "2024-01-01T00:00:00+00:00",
+  "snaps": [
+    {
+      "name": "test-gadget",
+      "type": "gadget",
+      "id": "gggggggggggggggggggggggggggggggg",
+      "default-channel": "24/stable",
+      "presence": "required"
+    },
+    {
+      "name": "test-kernel",
+      "type": "kernel",
+      "id": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+      "default-channel": "24/stable",
+      "presence": "required"
+    },
+    {
+      "name": "core24",
+      "type": "base",
+      "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "default-channel": "24/stable",
+      "presence": "required"
+    },
+    {
+      "name": "snapd",
+      "type": "snapd",
+      "id": "ssssssssssssssssssssssssssssssss",
+      "default-channel": "latest/stable",
+      "presence": "required"
+    },
+    {
+      "name": "test-app",
+      "type": "app",
+      "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "default-channel": "latest/stable",
+      "presence": "optional",
+      "modes": [
+        "run",
+        "ephemeral"
+      ],
+      "components": [
+        {
+          "name": "test-component",
+          "presence": "optional",
+          "modes": [
+            "run"
+          ]
+        }
+      ]
+    }
+  ]
+}

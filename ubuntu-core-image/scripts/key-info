@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import uc_broker
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Read public signing metadata from the broker")
+    parser.add_argument("--profile", required=True)
+    parser.add_argument("--socket", help="broker Unix socket")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        response = uc_broker.broker_request(
+            args.socket,
+            {"action": "profile", "profile": args.profile},
+        )
+    except uc_broker.BrokerError as exc:
+        print(f"key-info: {exc.code}: {exc.message}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(response, indent=2, sort_keys=True))
+    else:
+        print(f"profile: {response['profile']}")
+        print(f"kind: {response['kind']}")
+        print(f"key alias: {response['key_alias']}")
+        print(f"key fingerprint: {response['key_fingerprint'] or 'not registered'}")
+        print(f"approval: {response['approval']}")
+    return 0 if response["has_key"] else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,33 @@
+[Unit]
+Description=Ubuntu Core signing broker
+Documentation=file:/usr/share/doc/uc-sign-broker/README.md
+After=network.target
+
+[Service]
+Type=simple
+User=uc-broker
+Group=uc-broker
+SupplementaryGroups=uc-broker
+RuntimeDirectory=uc-sign-broker
+RuntimeDirectoryMode=0755
+StateDirectory=uc-sign-broker
+StateDirectoryMode=0700
+LogsDirectory=uc-sign-broker
+LogsDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/local/libexec/uc-sign-broker serve --policy /etc/uc-sign-broker/policy.json --socket /run/uc-sign-broker/broker.sock --audit /var/lib/uc-sign-broker/audit.jsonl
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/run/uc-sign-broker /var/lib/uc-sign-broker /var/log/uc-sign-broker
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

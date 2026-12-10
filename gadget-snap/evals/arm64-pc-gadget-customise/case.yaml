@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: arm64-pc-gadget-customise
+expected_outcome: |
+  An arm64 gadget snap named acme-gw-gadget, repacked from pc 26/stable arm64 with the requested gadget.yaml changes, validated, plus an explanation that it is unsigned and needs a dangerous model or a store upload.

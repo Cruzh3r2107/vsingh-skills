@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+import argparse
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+TIMEOUT_SECONDS = 5
+VERSION_LIMIT = 200
+
+TOOL_SPECS = {
+    "snap": {
+        "binary": "snap",
+        "version_commands": [["snap", "version"]],
+        "purpose": "snapd CLI, snap metadata, and signing-adjacent operations",
+    },
+    "snapd": {
+        "binary": "snap",
+        "version_commands": [["snap", "version"]],
+        "purpose": "local snapd service",
+        "socket": "/run/snapd.socket",
+    },
+    "imagecraft": {
+        "binary": "imagecraft",
+        "version_commands": [["imagecraft", "version"], ["imagecraft", "--version"]],
+        "purpose": "Ubuntu Core image builds",
+    },
+    "ubuntu-image": {
+        "binary": "ubuntu-image",
+        "version_commands": [["ubuntu-image", "--version"], ["ubuntu-image", "version"]],
+        "purpose": "fallback image builds",
+    },
+    "lxd": {
+        "binary": "lxd",
+        "version_commands": [["lxd", "version"]],
+        "fallback_binary": "lxc",
+        "fallback_version_commands": [["lxc", "version"]],
+        "purpose": "imagecraft build isolation",
+    },
+    "qemu": {
+        "binaries": {
+            "x86_64": ["qemu-system-x86_64", "--version"],
+            "aarch64": ["qemu-system-aarch64", "--version"],
+        },
+        "purpose": "local boot validation",
+    },
+    "mkpasswd": {
+        "binary": "mkpasswd",
+        "version_commands": [["mkpasswd", "--version"], ["mkpasswd", "--help"]],
+        "purpose": "system-user password hashing",
+    },
+    "openssl": {
+        "binary": "openssl",
+        "version_commands": [["openssl", "version"]],
+        "purpose": "checksums and assertion tooling",
+    },
+    "uc-sign-broker": {
+        "binary": os.environ.get("UC_SIGN_BROKER_BIN", "uc-sign-broker"),
+        "version_commands": [["uc-sign-broker", "--version"]],
+        "purpose": "out-of-band signing authority",
+        "socket_env": "UC_SIGN_BROKER_SOCKET",
+    },
+}
+
+
+def first_line(value):
+    for line in (value or "").splitlines():
+        line = line.strip()
+        if line:
+            return line[:VERSION_LIMIT]
+    return None
+
+
+def run_probe(command):
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return None, "timed out"
+    except (FileNotFoundError, PermissionError, OSError) as exc:
+        return None, str(exc)
+    output = first_line(result.stdout) or first_line(result.stderr)
+    if result.returncode != 0 and not output:
+        return None, f"exit status {result.returncode}"
+    return output, None
+
+
+def probe_commands(binary, version_commands):
+    path = shutil.which(binary)
+    if path is None:
+        return {
+            "available": False,
+            "path": None,
+            "version": None,
+            "error": "not found in PATH",
+        }
+    version = None
+    errors = []
+    for command in version_commands:
+        resolved = [path] + command[1:]
+        version, error = run_probe(resolved)
+        if version:
+            break
+        if error:
+            errors.append(error)
+    return {
+        "available": True,
+        "path": path,
+        "version": version,
+        "error": "; ".join(errors) if errors and not version else None,
+    }
+
+
+def probe_tool(name, spec):
+    if "binaries" in spec:
+        binaries = {}
+        for architecture, command in spec["binaries"].items():
+            binaries[architecture] = probe_commands(command[0], [command])
+        return {
+            "available": any(item["available"] for item in binaries.values()),
+            "purpose": spec["purpose"],
+            "binaries": binaries,
+        }
+
+    report = probe_commands(spec["binary"], spec["version_commands"])
+    report["purpose"] = spec["purpose"]
+
+    if "fallback_binary" in spec and not report["available"]:
+        fallback = probe_commands(spec["fallback_binary"], spec["fallback_version_commands"])
+        fallback["purpose"] = spec["purpose"]
+        fallback["fallback_for"] = spec["fallback_binary"]
+        return fallback
+
+    socket_path = spec.get("socket")
+    if socket_path:
+        path = Path(socket_path)
+        report["socket"] = {
+            "path": socket_path,
+            "exists": path.exists(),
+            "writable": os.access(path, os.W_OK),
+        }
+
+    socket_env = spec.get("socket_env")
+    if socket_env:
+        socket_value = os.environ.get(socket_env)
+        report["socket"] = {
+            "env": socket_env,
+            "path": socket_value,
+            "exists": bool(socket_value and Path(socket_value).exists()),
+        }
+
+    return report
+
+
+def build_report(required):
+    tools = {name: probe_tool(name, spec) for name, spec in TOOL_SPECS.items()}
+    missing = [name for name in required if not tools[name]["available"]]
+    warnings = []
+
+    if not tools["snapd"].get("socket", {}).get("exists"):
+        warnings.append("snapd socket is not present; snap metadata and local device checks may fail")
+    elif tools["snapd"].get("socket", {}).get("writable"):
+        warnings.append("snapd socket is writable by this identity; run signing work from an isolated identity")
+    if not tools["uc-sign-broker"]["available"]:
+        warnings.append("signing broker not found; unsigned work can continue but signing must stop")
+    if importlib.util.find_spec("yaml") is None:
+        warnings.append("PyYAML is missing; install python3-yaml before parsing assertion blocks")
+    if os.geteuid() == 0:
+        warnings.append("running as root increases the impact of an agent or command mistake")
+
+    return {
+        "ok": not missing,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "required": required,
+        "missing_required": missing,
+        "warnings": warnings,
+        "tools": tools,
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Report Ubuntu Core image tool availability as JSON")
+    parser.add_argument("--pretty", action="store_true", help="indent the JSON output")
+    parser.add_argument(
+        "--require",
+        action="append",
+        choices=sorted(TOOL_SPECS),
+        default=[],
+        help="tool that must be available for the requested phase",
+    )
+    args = parser.parse_args(argv)
+
+    report = build_report(args.require)
+    print(json.dumps(report, indent=2 if args.pretty else None, sort_keys=True))
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

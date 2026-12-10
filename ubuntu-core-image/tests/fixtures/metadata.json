@@ -1,0 +1,117 @@
+{
+  "test-gadget": {
+    "snap-id": "gggggggggggggggggggggggggggggggg",
+    "type": "gadget",
+    "channels": [
+      {
+        "channel": {
+          "name": "24/stable",
+          "track": "24",
+          "risk": "stable",
+          "architecture": "amd64"
+        },
+        "revision": 10,
+        "version": "1.0",
+        "download": {
+          "size": 1000000
+        }
+      }
+    ]
+  },
+  "test-kernel": {
+    "snap-id": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+    "type": "kernel",
+    "channels": [
+      {
+        "channel": {
+          "name": "24/stable",
+          "track": "24",
+          "risk": "stable",
+          "architecture": "amd64"
+        },
+        "revision": 20,
+        "version": "6.8",
+        "download": {
+          "size": 2000000
+        }
+      }
+    ]
+  },
+  "core24": {
+    "snap-id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "type": "base",
+    "channels": [
+      {
+        "channel": {
+          "name": "24/stable",
+          "track": "24",
+          "risk": "stable",
+          "architecture": "amd64"
+        },
+        "revision": 30,
+        "version": "24",
+        "download": {
+          "size": 3000000
+        }
+      }
+    ]
+  },
+  "snapd": {
+    "snap-id": "ssssssssssssssssssssssssssssssss",
+    "type": "snapd",
+    "channels": [
+      {
+        "channel": {
+          "name": "latest/stable",
+          "track": "latest",
+          "risk": "stable",
+          "architecture": "amd64"
+        },
+        "revision": 40,
+        "version": "2.63",
+        "download": {
+          "size": 4000000
+        }
+      }
+    ]
+  },
+  "test-app": {
+    "snap-id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "type": "app",
+    "channels": [
+      {
+        "channel": {
+          "name": "latest/stable",
+          "track": "latest",
+          "risk": "stable",
+          "architecture": "amd64"
+        },
+        "revision": 50,
+        "version": "1.2.3",
+        "download": {
+          "size": 5000000
+        }
+      }
+    ]
+  },
+  "console-conf": {
+    "snap-id": "cccccccccccccccccccccccccccccccc",
+    "type": "app",
+    "base": "core24",
+    "channels": [
+      {
+        "channel": {
+          "name": "24/stable",
+          "track": "24",
+          "risk": "stable",
+          "architecture": "amd64"
+        },
+        "revision": 40,
+        "version": "24.04",
+        "download": {
+          "size": 3000000
+        }
+      }
+    ]
+  }
+}

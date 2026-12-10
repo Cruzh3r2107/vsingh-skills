@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""List or delete LXD VMs and images left behind by image-pipeline.
+
+Only touches instances named uc-* that carry the user.ubuntu-core-image key,
+and images with the ubuntu-core-image=test property. Lists by default.
+"""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import uc_lxd
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--delete", action="store_true", help="delete what is listed")
+    parser.add_argument("--include-builder", action="store_true", help="also delete the reusable uc-builder VM")
+    args = parser.parse_args(argv)
+    try:
+        if args.delete:
+            result = uc_lxd.cleanup_all(include_builder=args.include_builder)
+        else:
+            result = {"instances": uc_lxd.list_owned(), "images": uc_lxd.list_owned_images()}
+    except uc_lxd.LxdError as exc:
+        print(f"lxd-cleanup: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, indent=2))
+    if args.delete:
+        return 0 if not result["remaining"]["instances"] and not result["remaining"]["images"] else 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

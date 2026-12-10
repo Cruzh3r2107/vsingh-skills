@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Validate a booted UC device over SSH and write a report."""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import uc_model
+import uc_validate
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", required=True, help="user@device or reachable host")
+    parser.add_argument("--model", required=True, help="signed model assertion")
+    parser.add_argument("--key")
+    parser.add_argument("--user", help="seeded system-user name")
+    parser.add_argument("--console-conf", choices=["yes", "no"])
+    parser.add_argument("--build-record", help="build-record.json for revision checks")
+    parser.add_argument("--out", help="write validation reports here")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        model = uc_model.load_model(args.model)
+    except (OSError, ValueError) as exc:
+        print(f"validate-image: cannot read model: {exc}", file=sys.stderr)
+        return 1
+    report = uc_validate.Report(image=None, device=args.host)
+    revisions = None
+    if args.build_record:
+        try:
+            record = json.loads(Path(args.build_record).read_text(encoding="utf-8"))
+            revisions = {item.get("name"): item.get("revision") for item in record.get("snaps", []) if isinstance(item, dict)}
+            report.artifacts.append({"build_record": str(args.build_record)})
+        except (OSError, json.JSONDecodeError) as exc:
+            report.add("build-record", False, detail=str(exc))
+    uc_validate.remote_model_check(args.host, model, report, key=args.key)
+    if report.ok:
+        uc_validate.remote_snaps(args.host, model, report, key=args.key, build_revisions=revisions)
+        uc_validate.remote_services(args.host, report, key=args.key)
+        uc_validate.remote_store(args.host, model, report, key=args.key)
+        uc_validate.remote_denials(args.host, report, key=args.key)
+        expected = {"yes": True, "no": False}.get(args.console_conf)
+        uc_validate.remote_first_boot(args.host, report, user=args.user, console_conf_expected=expected, key=args.key)
+    paths = None
+    if args.out:
+        paths = [str(item) for item in report.write(args.out)]
+        report.artifacts.append({"report": paths})
+    if args.json:
+        print(json.dumps(report.result(), indent=2, sort_keys=True))
+    else:
+        for item in report.checks:
+            print(f"{item['status']:7} {item['name']}: {item['detail']}")
+        print("PASS" if report.ok else "FAIL")
+    return 0 if report.ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

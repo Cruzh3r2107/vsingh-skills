@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import uc_model
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Resolve snap metadata without store credentials")
+    parser.add_argument("--name", required=True, help="snap name")
+    parser.add_argument("--channel", help="channel such as 24/stable")
+    parser.add_argument("--architecture", help="target architecture")
+    parser.add_argument("--metadata", help="local metadata fixture instead of the store")
+    parser.add_argument("--id", dest="fallback_id", help="keep this snap ID if resolution fails")
+    parser.add_argument("--pretty", action="store_true", help="indent JSON")
+    args = parser.parse_args(argv)
+
+    try:
+        result = uc_model.resolve_snap(
+            args.name,
+            channel=args.channel,
+            architecture=args.architecture,
+            metadata_file=args.metadata,
+            fallback_id=args.fallback_id,
+        )
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"resolve-snap: {exc}", file=sys.stderr)
+        return 1
+
+    print(json.dumps(result, indent=2 if args.pretty else None, sort_keys=True))
+    return 0 if result.get("resolved", True) or args.fallback_id else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

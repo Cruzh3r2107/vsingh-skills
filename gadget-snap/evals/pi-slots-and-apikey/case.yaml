@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: pi-slots-and-apikey
+expected_outcome: |
+  The pi 26 arm64 gadget is fetched and inspected (no connections), an rs485 serial-port slot is added to meta/snap.yaml, MODEL_APIKEY is set from the file without echoing it, the prepare-device hook exists, and the gadget is validated and repacked.

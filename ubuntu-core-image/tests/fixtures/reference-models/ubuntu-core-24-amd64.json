@@ -1,0 +1,15 @@
+{
+  "type": "model",
+  "series": "16",
+  "model": "ubuntu-core-24-amd64",
+  "architecture": "amd64",
+  "base": "core24",
+  "grade": "dangerous",
+  "snaps": [
+    {"name": "pc", "type": "gadget"},
+    {"name": "pc-kernel", "type": "kernel"},
+    {"name": "core24", "type": "base"},
+    {"name": "snapd", "type": "snapd"},
+    {"name": "console-conf", "type": "app"}
+  ]
+}

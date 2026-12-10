@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""Write a hardware validation bundle for a non-QEMU target."""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import uc_validate
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("image")
+    parser.add_argument("--out-dir", required=True)
+    parser.add_argument("--checksum")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        bundle = uc_validate.hardware_bundle(args.image, args.out_dir, checksum=args.checksum)
+    except OSError as exc:
+        print(f"hardware-handoff: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(bundle, indent=2, sort_keys=True))
+    else:
+        print(Path(args.out_dir) / "hardware-handoff.md")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
