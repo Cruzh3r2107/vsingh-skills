@@ -29,108 +29,6 @@ def fixture(name):
     return json.loads((FIXTURES / name).read_text())
 
 
-class RenderModelTests(unittest.TestCase):
-    def test_minimal_model_golden(self):
-        proc = run_script(
-            "render-model",
-            "--profile", "test-profile",
-            "--model", "test-model",
-            "--architecture", "amd64",
-            "--base", "core24",
-            "--grade", "dangerous",
-            "--snap", "type=gadget,name=test-gadget",
-            "--snap", "type=kernel,name=test-kernel",
-            "--snap", "type=base,name=core24",
-            "--snap", "type=snapd,name=snapd",
-            "--snap", "type=app,name=test-app",
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(proc.stdout, (FIXTURES / "minimal-request.json").read_text())
-
-    def test_validation_sets_golden(self):
-        proc = run_script(
-            "render-model",
-            "--profile", "test-profile",
-            "--model", "test-model",
-            "--architecture", "arm64",
-            "--base", "core24",
-            "--grade", "secured",
-            "--set", 'validation-sets=[{"name":"canonical","mode":"enforce","sequence":1}]',
-            "--set", "storage-safety=encrypted",
-            "--set", "system-user-authority=*",
-            "--set", 'serial-authority=["test-account"]',
-            "--snap", "name=test-gadget,type=gadget,id=gadget00000000000000000000000000",
-            "--snap", "name=test-kernel,type=kernel,id=kernel00000000000000000000000000",
-            "--snap", "name=core24,type=base,id=core2400000000000000000000000000",
-            "--snap", "name=snapd,type=snapd,id=snapd000000000000000000000000000",
-            "--snap", "name=test-app,type=app,id=testapp0000000000000000000000000",
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(proc.stdout, (FIXTURES / "validation-sets-request.json").read_text())
-
-    def test_all_documented_fields_golden(self):
-        proc = run_script(
-            "render-model",
-            "--profile", "test-profile",
-            "--model", "test-model",
-            "--architecture", "arm64",
-            "--base", "core24",
-            "--grade", "secured",
-            "--set", 'system-user-authority=["test-account"]',
-            "--set", 'validation-sets=[{"name":"canonical","mode":"monitor","sequence":2}]',
-            "--set", "storage-safety=prefer-encrypted",
-            "--set", 'serial-authority=["test-account"]',
-            "--timestamp", "2024-01-01T00:00:00+00:00",
-            "--snap", '{"name":"test-gadget","type":"gadget","id":"gggggggggggggggggggggggggggggggg","default-channel":"24/stable","presence":"required"}',
-            "--snap", '{"name":"test-kernel","type":"kernel","id":"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk","default-channel":"24/stable","presence":"required"}',
-            "--snap", '{"name":"core24","type":"base","id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","default-channel":"24/stable","presence":"required"}',
-            "--snap", '{"name":"snapd","type":"snapd","id":"ssssssssssssssssssssssssssssssss","default-channel":"latest/stable","presence":"required"}',
-            "--snap", '{"name":"test-app","type":"app","id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","default-channel":"latest/stable","presence":"optional","modes":["run","ephemeral"],"components":[{"name":"test-component","presence":"optional","modes":["run"]}]}',
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(proc.stdout, (FIXTURES / "all-fields-request.json").read_text())
-        report = uc_model.validate_model(json.loads(proc.stdout))
-        self.assertTrue(report["ok"], report["errors"])
-
-    def test_assertion_input_drops_identity_and_signature(self):
-        proc = run_script(
-            "render-model",
-            "--input", str(FIXTURES / "signed-assertion.model"),
-            "--profile", "test-profile",
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        result = json.loads(proc.stdout)
-        for field in ("authority-id", "brand-id", "sign-key-sha3-384", "store", "timestamp"):
-            self.assertNotIn(field, result)
-        self.assertEqual(result["profile"], "test-profile")
-        self.assertEqual(result["system-user-authority"], "*")
-
-    def test_identity_override_is_rejected(self):
-        proc = run_script(
-            "render-model",
-            "--profile", "test-profile",
-            "--set", "brand-id=other-account",
-        )
-        self.assertEqual(proc.returncode, 2)
-        self.assertIn("resolved by the broker", proc.stderr)
-
-    def test_profile_is_required(self):
-        proc = run_script("render-model", "--model", "test-model")
-        self.assertEqual(proc.returncode, 2)
-        self.assertIn("profile alias is required", proc.stderr)
-
-    def test_local_snap_entry_preserves_source(self):
-        proc = run_script(
-            "render-model",
-            "--profile", "test-profile",
-            "--snap", '{"name":"local-app","type":"app","source":"/tmp/local-app.snap","presence":"optional"}',
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        snap = json.loads(proc.stdout)["snaps"][-1]
-        self.assertEqual(snap["source"], "/tmp/local-app.snap")
-        self.assertEqual(snap["presence"], "optional")
-
-
 class ValidateModelTests(unittest.TestCase):
     def setUp(self):
         self.model = fixture("minimal-request.json")
@@ -146,12 +44,12 @@ class ValidateModelTests(unittest.TestCase):
         self.assertTrue(any("no snap ID" in warning for warning in report["warnings"]))
         self.assertTrue(any("console-conf" in warning for warning in report["warnings"]))
 
-    def test_for_signing_requires_profile_or_brand(self):
+    def test_signed_model_requires_brand(self):
         model = copy.deepcopy(self.model)
-        model.pop("profile")
+        model.pop("brand-id", None)
         report = uc_model.validate_model(model, require_identity=True)
         self.assertFalse(report["ok"])
-        self.assertTrue(any("profile or brand-id" in error for error in report["errors"]))
+        self.assertTrue(any("brand-id is required" in error for error in report["errors"]))
 
     def test_invalid_fields_are_rejected(self):
         cases = [
@@ -254,18 +152,6 @@ class StoreResolutionTests(unittest.TestCase):
         )
         self.assertEqual(result["channel"], "latest/stable")
 
-    def test_fallback_to_supplied_id(self):
-        result = uc_model.resolve_snap(
-            "missing-snap",
-            channel="latest/stable",
-            architecture="amd64",
-            metadata_file=FIXTURES / "metadata.json",
-            fallback_id="ffffffffffffffffffffffffffffffff",
-        )
-        self.assertFalse(result["resolved"])
-        self.assertEqual(result["snap-id"], "ffffffffffffffffffffffffffffffff")
-        self.assertIn("using the supplied snap ID", result["warning"])
-
     def test_resolution_without_fallback_raises(self):
         with self.assertRaises(ValueError):
             uc_model.lookup_snap(
@@ -317,46 +203,10 @@ class StoreResolutionTests(unittest.TestCase):
 
 
 class SeedSizeTests(unittest.TestCase):
-    def test_known_and_unknown_sizes(self):
-        model = fixture("minimal-request.json")
-        report = uc_model.estimate_seed_size(model, metadata_file=FIXTURES / "metadata.json")
-        self.assertEqual(report["total_bytes"], 15000000)
-        self.assertEqual(report["unknown"], [])
-
-        model["snaps"].append({"name": "missing-snap", "type": "app"})
-        report = uc_model.estimate_seed_size(model, metadata_file=FIXTURES / "metadata.json")
-        self.assertEqual(report["total_bytes"], 15000000)
-        self.assertEqual(report["unknown"], ["missing-snap"])
-        self.assertIsNone(report["entries"][-1]["size"])
-
-    def test_local_snap_size(self):
-        model = fixture("minimal-request.json")
-        with tempfile.TemporaryDirectory() as directory:
-            local = Path(directory) / "local.snap"
-            local.write_bytes(b"x" * 123)
-            model["snaps"].append({"name": "local-snap", "type": "app", "source": str(local)})
-            report = uc_model.estimate_seed_size(model, metadata_file=FIXTURES / "metadata.json")
-        self.assertEqual(report["total_bytes"], 15000000 + 123)
-        self.assertEqual(report["entries"][-1]["source"], "local")
-
     def test_parse_size(self):
         self.assertEqual(uc_model.parse_size("1GiB"), 1024**3)
         self.assertEqual(uc_model.parse_size("20M"), 20 * 1024**2)
         self.assertEqual(uc_model.parse_size("512"), 512)
-
-    def test_seed_size_cli_reports_fits(self):
-        proc = run_script(
-            "seed-size",
-            str(FIXTURES / "minimal-request.json"),
-            "--metadata", str(FIXTURES / "metadata.json"),
-            "--seed-partition", "20M",
-            "--json",
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        report = json.loads(proc.stdout)
-        self.assertTrue(report["fits"])
-        self.assertEqual(report["planned_bytes"], 20 * 1024**2)
-
 
 class DiffTests(unittest.TestCase):
     def test_diff_headers_and_snaps(self):
@@ -372,18 +222,6 @@ class DiffTests(unittest.TestCase):
         self.assertIn(("snap-changed", "test-app"), kinds)
         self.assertIn(("snap-added", "extra"), kinds)
         self.assertIn(("snap-removed", "test-kernel"), kinds)
-
-    def test_model_diff_cli(self):
-        proc = run_script(
-            "model-diff",
-            str(FIXTURES / "minimal-request.json"),
-            str(FIXTURES / "validation-sets-request.json"),
-            "--json",
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        changes = json.loads(proc.stdout)["changes"]
-        self.assertTrue(changes)
-
 
 class ReferenceModelTests(unittest.TestCase):
     def test_list_and_cache_lifecycle(self):

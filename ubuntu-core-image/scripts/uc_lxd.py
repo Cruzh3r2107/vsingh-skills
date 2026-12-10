@@ -52,7 +52,10 @@ class LxdError(RuntimeError):
 def lxc(args, timeout=120, check=True, input_text=None):
     command = ["lxc", *args]
     try:
-        proc = subprocess.run(command, text=True, capture_output=True, timeout=timeout, input=input_text)
+        # `lxc init/launch` read instance config from stdin when it is not a terminal; an
+        # inherited, never-closed pipe makes them wait forever. Always give them an empty stdin.
+        proc = subprocess.run(command, text=True, capture_output=True, timeout=timeout, input=input_text,
+                              stdin=None if input_text is not None else subprocess.DEVNULL)
     except FileNotFoundError as exc:
         raise LxdError("lxc is not installed") from exc
     except subprocess.TimeoutExpired as exc:
@@ -226,7 +229,7 @@ def wait_for_agent(name, timeout=300):
 def vm_exec(name, script, timeout=600, log=None, check=True):
     proc = subprocess.run(
         ["lxc", "exec", name, "--", "bash", "-euo", "pipefail", "-c", script],
-        text=True, capture_output=True, timeout=timeout,
+        text=True, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL,
     )
     if log is not None:
         with open(log, "a", encoding="utf-8") as handle:
@@ -257,9 +260,6 @@ def prepare_builder(name, builders, log):
             tools[snap] = version
         else:
             tools[snap] = None
-    if "imagecraft" in builders:
-        # imagecraft builds in LXD by default; give it its own LXD inside the builder VM.
-        vm_exec(name, "snap list lxd >/dev/null 2>&1 || snap install lxd; lxd init --auto", timeout=900, log=log)
     return tools
 
 
@@ -283,9 +283,8 @@ def ensure_builder(builders, log, cpus=4, memory="8GiB", disk="30GiB", fresh=Fal
     wait_for_agent(name)
     marker = vm_exec(name, f"cat {BUILDER_READY} 2>/dev/null || true", log=log, check=False).stdout.strip()
     tools = json.loads(marker) if marker.startswith("{") else None
-    if tools is None or ("imagecraft" in builders and not tools.get("lxd")):
+    if tools is None or any(not tools.get(b) for b in builders):
         tools = prepare_builder(name, builders, log)
-        tools["lxd"] = "imagecraft" in builders
         vm_exec(name, f"echo {shlex.quote(json.dumps(tools))} > {BUILDER_READY}", log=log)
     vm_exec(name, "rm -rf /root/build && mkdir -p /root/build/snaps /root/build/out", log=log)
     return name, tools, not exists

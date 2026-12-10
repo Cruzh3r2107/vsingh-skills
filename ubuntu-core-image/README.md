@@ -24,7 +24,7 @@ In Claude Code:
 1. Claude shows a plan. Reply `yes` or change it.
 2. Claude asks for your account ID (`snapcraft whoami`).
 3. You sign: `snap sign -k <key-name> <name>.json > <name>.model`
-4. Claude builds the image in an LXD VM, boots it in another, and gives you the `.img`.
+4. Claude builds the image with ubuntu-image (or imagecraft) in an LXD VM, boots it in another, and gives you the `.img`.
 
 Claude never signs anything; you run the `snap sign` command yourself.
 

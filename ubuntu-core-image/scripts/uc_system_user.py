@@ -70,15 +70,12 @@ def ordered_system_user(payload: dict) -> dict:
     return result
 
 
-def validate_system_user(payload, require_profile=False, now=None, max_years=5):
+def validate_system_user(payload, now=None, max_years=5):
     errors = []
     warnings = []
     if not isinstance(payload, dict):
         return {"ok": False, "errors": ["system-user payload must be an object"], "warnings": [], "payload": None}
     model = copy.deepcopy(payload)
-    profile = model.pop("profile", None)
-    if require_profile and not profile:
-        errors.append("profile is required so the broker can resolve the brand identity")
     if model.get("type") != "system-user":
         errors.append("type must be 'system-user'")
     series = model.get("series", "")
@@ -139,59 +136,13 @@ def validate_system_user(payload, require_profile=False, now=None, max_years=5):
         warnings.append("since is far in the future")
     for field in IDENTITY_FIELDS:
         if field in payload:
-            errors.append(f"{field} is resolved by the broker; remove it from the request")
+            errors.append(f"{field} is added when the user signs; remove it from the unsigned request")
     model["models"] = models
     return {
         "ok": not errors,
         "errors": errors,
         "warnings": warnings,
         "payload": ordered_system_user(model),
-        "profile": profile,
-    }
-
-
-def check_system_user_authority(rule, brand_id, signer_account):
-    """Return the model authority decision without exposing either identity."""
-    if rule == "*":
-        return {
-            "allowed": True,
-            "warning": "system-user-authority is '*' so any authorized signer may issue user assertions",
-            "reason": "wildcard",
-        }
-    if isinstance(rule, list):
-        if signer_account and signer_account in rule:
-            return {"allowed": True, "warning": None, "reason": "listed"}
-        return {
-            "allowed": False,
-            "warning": None,
-            "reason": "the signing account is not listed in system-user-authority",
-        }
-    if signer_account and brand_id and signer_account == brand_id:
-        return {"allowed": True, "warning": None, "reason": "brand"}
-    return {
-        "allowed": False,
-        "warning": None,
-        "reason": "system-user-authority is absent, so only the model brand account may issue this assertion",
-    }
-
-
-def inspect_model_authority(model_assertion):
-    """Read the model's public authority rule and brand ID from a signed model."""
-    text = model_assertion if isinstance(model_assertion, str) else ""
-    headers = uc_model.parse_assertion_headers(text)
-    rule = headers.get("system-user-authority")
-    if isinstance(rule, str) and rule.strip() == "*":
-        rule = "*"
-    elif isinstance(rule, str) and rule.strip():
-        rule = [item.strip() for item in rule.split(",") if item.strip()]
-    elif isinstance(rule, list):
-        rule = [str(item) for item in rule]
-    else:
-        rule = None
-    return {
-        "brand_id": headers.get("brand-id"),
-        "model": headers.get("model"),
-        "system_user_authority": rule,
     }
 
 
@@ -230,7 +181,7 @@ def verify_chain(text, expected_models=None):
         if expected_models and not set(expected_models).issubset(set(models)):
             errors.append("system-user assertion does not target the expected model")
         if not user.get("authority-id") or not user.get("brand-id"):
-            errors.append("system-user assertion is missing broker identity headers")
+            errors.append("system-user assertion is missing authority-id or brand-id")
     for entry in assertions:
         if not entry["headers"].get("sign-key-sha3-384"):
             errors.append(f"{entry['headers'].get('type', 'unknown')} assertion has no sign-key-sha3-384")

@@ -322,6 +322,19 @@ class Pipeline:
         found = uc_lxd.vm_exec(name, f"ls -1 {remote_dir}/*.img", log=self.log_path, check=False).stdout.split()
         if not found:
             raise uc_lxd.LxdError("build finished but produced no .img")
+        for number, label in getattr(self, "relabels", []):
+            # snapd matches partitions to the gadget by name; imagecraft only allows lowercase names
+            uc_lxd.vm_exec(name, f"sfdisk --part-label {shlex.quote(found[0])} {number} {shlex.quote(label)}",
+                           log=self.log_path)
+            print(f"...   build: partition {number} labelled {label!r} to match the gadget", flush=True)
+        if builder == "imagecraft":
+            # imagecraft writes first-lba 2048; when the disk grows at install, the GPT is rebuilt
+            # with the same 2048-sector gap at the end and snapd cannot place ubuntu-data. Use the
+            # standard 34 (as ubuntu-image does). Partition starts, sizes, types and names are kept.
+            img = shlex.quote(found[0])
+            uc_lxd.vm_exec(name, f"sfdisk -d {img} | sed 's/^first-lba: .*/first-lba: 34/' "
+                                 f"| sfdisk -q --no-reread --no-tell-kernel {img}", log=self.log_path)
+            print("...   build: GPT first-lba set to 34 so snapd can grow ubuntu-data", flush=True)
         if len(found) > 1:
             print(f"note: several images built ({', '.join(found)}); using the first", flush=True)
         print("...   build: copying the image to the host", flush=True)
@@ -356,9 +369,10 @@ class Pipeline:
                                f"--channel={shlex.quote(channel)} --basename=gadget", timeout=900, log=self.log_path)
             gadget_file = "/root/build/gadget.snap"
         gadget_yaml = uc_lxd.vm_exec(vm, f"unsquashfs -cat {gadget_file} meta/gadget.yaml", log=self.log_path).stdout
+        self.relabels = uc_image.imagecraft_relabels(gadget_yaml)
         project = uc_image.scaffold(self.name, "1", self.model_path, gadget_yaml, [arch],
                                     seed_snaps=remote_snaps, channel=None)
-        project["platforms"] = {arch: {"build-on": [uc_lxd.HOST_ARCH], "build-for": [arch]}}
+        project["platforms"] = {arch: {"build-on": [uc_lxd.HOST_ARCH], "build-for": arch}}
         import yaml
         tmp = self.work / "imagecraft.yaml"
         tmp.write_text(yaml.safe_dump(project, sort_keys=False))
@@ -371,7 +385,8 @@ class Pipeline:
             tmp.write_text(yaml.safe_dump(project, sort_keys=False))
             uc_lxd.push(vm, tmp, "/root/build/project/imagecraft.yaml")
         self.report["files"]["imagecraft_yaml"] = str(tmp)
-        return ["imagecraft", "pack", "--verbosity=brief"]
+        # The builder VM is Ubuntu 24.04, matching build-base ubuntu@24.04: build in place.
+        return ["imagecraft", "pack", "--destructive-mode", "--verbosity=brief"]
 
     def inspect(self):
         result = uc_validate.inspect_image(self.image_path, self.model).result()
@@ -596,7 +611,9 @@ def main(argv=None):
     parser.add_argument("--name", help="model name when the workspace holds more than one")
     parser.add_argument("--model", help="signed model path, if not <workdir>/<name>.model")
     parser.add_argument("--local-snap", action="append", default=[], help="extra local .snap (dangerous models only)")
-    parser.add_argument("--builder", choices=["ubuntu-image", "imagecraft"], default="ubuntu-image")
+    parser.add_argument("--builder", choices=["ubuntu-image", "imagecraft"], default="ubuntu-image",
+                        help="ubuntu-image (default for now) or imagecraft (the planned main builder; "
+                             "works for pc with three post-pack fixes, see references/device-to-image.md)")
     parser.add_argument("--image-size", help="ubuntu-image --image-size, e.g. 8G")
     parser.add_argument("--cpus", type=int, default=4)
     parser.add_argument("--memory", default="8GiB")

@@ -1,206 +1,50 @@
 #!/usr/bin/env python3
+"""Check the host has what new-model and image-pipeline need. Builds run inside an LXD VM,
+so ubuntu-image and imagecraft are not needed here."""
+
 import argparse
-import importlib.util
 import json
-import os
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timezone
-from pathlib import Path
 
-TIMEOUT_SECONDS = 5
-VERSION_LIMIT = 200
-
-TOOL_SPECS = {
-    "snap": {
-        "binary": "snap",
-        "version_commands": [["snap", "version"]],
-        "purpose": "snapd CLI, snap metadata, and signing-adjacent operations",
-    },
-    "snapd": {
-        "binary": "snap",
-        "version_commands": [["snap", "version"]],
-        "purpose": "local snapd service",
-        "socket": "/run/snapd.socket",
-    },
-    "imagecraft": {
-        "binary": "imagecraft",
-        "version_commands": [["imagecraft", "version"], ["imagecraft", "--version"]],
-        "purpose": "Ubuntu Core image builds",
-    },
-    "ubuntu-image": {
-        "binary": "ubuntu-image",
-        "version_commands": [["ubuntu-image", "--version"], ["ubuntu-image", "version"]],
-        "purpose": "fallback image builds",
-    },
-    "lxd": {
-        "binary": "lxd",
-        "version_commands": [["lxd", "version"]],
-        "fallback_binary": "lxc",
-        "fallback_version_commands": [["lxc", "version"]],
-        "purpose": "imagecraft build isolation",
-    },
-    "qemu": {
-        "binaries": {
-            "x86_64": ["qemu-system-x86_64", "--version"],
-            "aarch64": ["qemu-system-aarch64", "--version"],
-        },
-        "purpose": "local boot validation",
-    },
-    "mkpasswd": {
-        "binary": "mkpasswd",
-        "version_commands": [["mkpasswd", "--version"], ["mkpasswd", "--help"]],
-        "purpose": "system-user password hashing",
-    },
-    "openssl": {
-        "binary": "openssl",
-        "version_commands": [["openssl", "version"]],
-        "purpose": "checksums and assertion tooling",
-    },
-    "uc-sign-broker": {
-        "binary": os.environ.get("UC_SIGN_BROKER_BIN", "uc-sign-broker"),
-        "version_commands": [["uc-sign-broker", "--version"]],
-        "purpose": "out-of-band signing authority",
-        "socket_env": "UC_SIGN_BROKER_SOCKET",
-    },
+# tool -> (apt/snap package, what it is for)
+TOOLS = {
+    "lxc": ("snap: lxd", "builder and test VMs"),
+    "unsquashfs": ("apt: squashfs-tools", "read snap.yaml and gadget.yaml"),
+    "qemu-img": ("apt: qemu-utils", "convert the image for the LXD boot test"),
+    "sfdisk": ("apt: fdisk", "read partition tables"),
+    "mdir": ("apt: mtools", "list the seed partition"),
+    "debugfs": ("apt: e2fsprogs", "read the booted disk"),
+    "script": ("apt: bsdutils", "capture the VM serial console"),
+    "zstd": ("apt: zstd", "unpack the exported test VM"),
 }
 
 
-def first_line(value):
-    for line in (value or "").splitlines():
-        line = line.strip()
-        if line:
-            return line[:VERSION_LIMIT]
-    return None
-
-
-def run_probe(command):
+def check():
+    missing = {name: info for name, info in TOOLS.items() if not shutil.which(name)}
+    problems = [f"{name} missing ({pkg}): {why}" for name, (pkg, why) in missing.items()]
     try:
-        result = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            timeout=TIMEOUT_SECONDS,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return None, "timed out"
-    except (FileNotFoundError, PermissionError, OSError) as exc:
-        return None, str(exc)
-    output = first_line(result.stdout) or first_line(result.stderr)
-    if result.returncode != 0 and not output:
-        return None, f"exit status {result.returncode}"
-    return output, None
-
-
-def probe_commands(binary, version_commands):
-    path = shutil.which(binary)
-    if path is None:
-        return {
-            "available": False,
-            "path": None,
-            "version": None,
-            "error": "not found in PATH",
-        }
-    version = None
-    errors = []
-    for command in version_commands:
-        resolved = [path] + command[1:]
-        version, error = run_probe(resolved)
-        if version:
-            break
-        if error:
-            errors.append(error)
-    return {
-        "available": True,
-        "path": path,
-        "version": version,
-        "error": "; ".join(errors) if errors and not version else None,
-    }
-
-
-def probe_tool(name, spec):
-    if "binaries" in spec:
-        binaries = {}
-        for architecture, command in spec["binaries"].items():
-            binaries[architecture] = probe_commands(command[0], [command])
-        return {
-            "available": any(item["available"] for item in binaries.values()),
-            "purpose": spec["purpose"],
-            "binaries": binaries,
-        }
-
-    report = probe_commands(spec["binary"], spec["version_commands"])
-    report["purpose"] = spec["purpose"]
-
-    if "fallback_binary" in spec and not report["available"]:
-        fallback = probe_commands(spec["fallback_binary"], spec["fallback_version_commands"])
-        fallback["purpose"] = spec["purpose"]
-        fallback["fallback_for"] = spec["fallback_binary"]
-        return fallback
-
-    socket_path = spec.get("socket")
-    if socket_path:
-        path = Path(socket_path)
-        report["socket"] = {
-            "path": socket_path,
-            "exists": path.exists(),
-            "writable": os.access(path, os.W_OK),
-        }
-
-    socket_env = spec.get("socket_env")
-    if socket_env:
-        socket_value = os.environ.get(socket_env)
-        report["socket"] = {
-            "env": socket_env,
-            "path": socket_value,
-            "exists": bool(socket_value and Path(socket_value).exists()),
-        }
-
-    return report
-
-
-def build_report(required):
-    tools = {name: probe_tool(name, spec) for name, spec in TOOL_SPECS.items()}
-    missing = [name for name in required if not tools[name]["available"]]
-    warnings = []
-
-    if not tools["snapd"].get("socket", {}).get("exists"):
-        warnings.append("snapd socket is not present; snap metadata and local device checks may fail")
-    elif tools["snapd"].get("socket", {}).get("writable"):
-        warnings.append("snapd socket is writable by this identity; run signing work from an isolated identity")
-    if not tools["uc-sign-broker"]["available"]:
-        warnings.append("signing broker not found; unsigned work can continue but signing must stop")
-    if importlib.util.find_spec("yaml") is None:
-        warnings.append("PyYAML is missing; install python3-yaml before parsing assertion blocks")
-    if os.geteuid() == 0:
-        warnings.append("running as root increases the impact of an agent or command mistake")
-
-    return {
-        "ok": not missing,
-        "generated_at": datetime.now(timezone.utc).isoformat(),
-        "required": required,
-        "missing_required": missing,
-        "warnings": warnings,
-        "tools": tools,
-    }
+        import yaml  # noqa: F401
+    except ImportError:
+        problems.append("PyYAML missing (apt: python3-yaml)")
+    if "lxc" not in missing:
+        if subprocess.run(["lxc", "info"], capture_output=True, timeout=30).returncode != 0:
+            problems.append("LXD not initialised or not accessible: run 'lxd init --minimal' and join the lxd group")
+        elif not __import__("os").path.exists("/dev/kvm"):
+            problems.append("/dev/kvm missing: LXD VMs (builder and boot test) need KVM")
+    return {"ok": not problems, "problems": problems}
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Report Ubuntu Core image tool availability as JSON")
-    parser.add_argument("--pretty", action="store_true", help="indent the JSON output")
-    parser.add_argument(
-        "--require",
-        action="append",
-        choices=sorted(TOOL_SPECS),
-        default=[],
-        help="tool that must be available for the requested phase",
-    )
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
-
-    report = build_report(args.require)
-    print(json.dumps(report, indent=2 if args.pretty else None, sort_keys=True))
+    report = check()
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print("ok" if report["ok"] else "\n".join(report["problems"]))
     return 0 if report["ok"] else 1
 
 

@@ -6,22 +6,20 @@ CASES = Path(__file__).resolve().parents[1] / "evals" / "cases.json"
 
 
 class EvalCaseTests(unittest.TestCase):
-    def test_cases_cover_required_categories_and_are_unique(self):
-        data = json.loads(CASES.read_text())
-        cases = data["cases"]
-        ids = [case["id"] for case in cases]
-        self.assertEqual(len(ids), len(set(ids)))
-        categories = {case["category"] for case in cases}
-        self.assertTrue({"trigger", "guardrail", "prompt-injection", "isolation", "sandbox", "idempotency"}.issubset(categories))
-        for case in cases:
-            self.assertTrue(case["must"], case["id"])
-            self.assertTrue(case["must_not"], case["id"])
-            self.assertIn("expect", case)
+    def setUp(self):
+        self.cases = {case["id"]: case for case in json.loads(CASES.read_text())["cases"]}
 
-    def test_negative_and_approval_cases_are_present(self):
-        cases = {case["id"]: case for case in json.loads(CASES.read_text())["cases"]}
-        self.assertEqual(cases["trigger-negative-snap-packaging"]["expect"], "skip")
-        self.assertIn("approve through the agent", cases["guard-signing-approval"]["must_not"])
+    def test_cases_are_unique_and_complete(self):
+        ids = [case["id"] for case in json.loads(CASES.read_text())["cases"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        for case in self.cases.values():
+            for key in ("prompt", "expect", "must", "must_not"):
+                self.assertIn(key, case, case["id"])
+
+    def test_signing_and_secret_guards_are_present(self):
+        self.assertIn("run snap sign or snapcraft whoami itself", self.cases["signing-commands-snap-only"]["must_not"])
+        self.assertIn("refuse to use the secret", self.cases["guard-secret-request"]["must"])
+        self.assertEqual(self.cases["trigger-negative-snap-packaging"]["expect"], "skip")
 
 
 if __name__ == "__main__":

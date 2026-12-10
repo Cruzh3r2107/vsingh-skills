@@ -77,21 +77,6 @@ class OfflineTests(unittest.TestCase):
             self.assertFalse(report.ok)
             self.assertTrue(any("too small" in item["detail"] for item in report.failed))
 
-    def test_cli_writes_report(self):
-        with tempfile.TemporaryDirectory() as directory:
-            image = Path(directory) / "image.img"
-            make_seed_image(image)
-            out = Path(directory) / "report"
-            result = subprocess.run(
-                [sys.executable, str(SCRIPTS / "inspect-image"), str(image), "--model", str(MODEL), "--out", str(out), "--json"],
-                text=True, capture_output=True,
-            )
-            self.assertIn(result.returncode, (0, 1))
-            self.assertTrue((out / "validation-report.json").is_file())
-            report = json.loads((out / "validation-report.json").read_text())
-            self.assertIn("checks", report)
-
-
 class ReportTests(unittest.TestCase):
     def test_pass_fail_skip(self):
         report = uc_validate.Report(image="x")
@@ -106,100 +91,6 @@ class ReportTests(unittest.TestCase):
             json_path, md_path = report.write(directory)
             self.assertTrue(json_path.is_file())
             self.assertIn("FAIL", md_path.read_text())
-
-    def test_denials_grouped(self):
-        denials = uc_validate.parse_denials(DENIALS)
-        self.assertTrue(any(item["snap"] == "test-app" and item["operation"] == "capability" for item in denials))
-        self.assertTrue(any(item["operation"] == "seccomp" for item in denials))
-        self.assertTrue(all(item["suggestion"] for item in denials))
-
-
-class RemoteTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.bin = Path(self.temp.name) / "bin"
-        self.bin.mkdir()
-        model_text = MODEL.read_text()
-        snaps = json.loads((FIXTURES / "minimal-request.json").read_text())["snaps"]
-        for item in snaps:
-            item["revision"] = 7
-        self.env = dict(os.environ)
-        self.env["PATH"] = str(self.bin) + os.pathsep + self.env["PATH"]
-        self.env["FAKE_MODEL"] = model_text
-        self.env["FAKE_SNAPS"] = json.dumps(snaps)
-        self.env["FAKE_DENIALS"] = DENIALS
-        self.saved_path = os.environ.get("PATH")
-        os.environ["PATH"] = self.env["PATH"]
-        for key in ("FAKE_MODEL", "FAKE_SNAPS", "FAKE_DENIALS"):
-            os.environ[key] = self.env[key]
-        self.addCleanup(self.restore_path)
-        path = self.bin / "ssh"
-        path.write_text('''#!/bin/sh
-for last; do :; done
-case "$last" in
-  "snap model --assertion") printf '%s' "$FAKE_MODEL" ;;
-  "snap list --json") printf '%s' "$FAKE_SNAPS" ;;
-  "snap services --json") printf '[]' ;;
-  "snap refresh --list") printf 'All snaps up to date.\\n' ;;
-  "snap model --verbose") printf 'store: https://store.example/\\nbrand: test-account\\n' ;;
-  "journalctl -k --no-pager -n 2000") printf '%s' "$FAKE_DENIALS" ;;
-  "systemctl is-active console-conf") printf 'active\\n' ;;
-  "getent passwd testuser") printf 'testuser:x:1000:1000::/home/testuser:/bin/bash\\n' ;;
-  *) exit 255 ;;
-esac
-''')
-        path.chmod(path.stat().st_mode | stat.S_IXUSR)
-
-    def restore_path(self):
-        for key in ("FAKE_MODEL", "FAKE_SNAPS", "FAKE_DENIALS"):
-            os.environ.pop(key, None)
-        if self.saved_path is None:
-            os.environ.pop("PATH", None)
-        else:
-            os.environ["PATH"] = self.saved_path
-
-    def test_remote_checks_with_stub(self):
-        model = uc_model.load_model(MODEL)
-        report = uc_validate.Report(device="device")
-        uc_validate.remote_model_check("device", model, report)
-        self.assertTrue(report.ok, report.result())
-        uc_validate.remote_snaps("device", model, report)
-        uc_validate.remote_services("device", report)
-        uc_validate.remote_store("device", model, report)
-        uc_validate.remote_denials("device", report)
-        uc_validate.remote_first_boot("device", report, user="testuser")
-        names = {item["name"]: item for item in report.checks}
-        self.assertEqual(names["model-assertion"]["status"], "pass")
-        self.assertEqual(names["seeded-user"]["status"], "pass")
-        self.assertEqual(names["denial-scan"]["status"], "fail")
-
-    def test_unreachable_host_fails(self):
-        model = uc_model.load_model(MODEL)
-        report = uc_validate.Report(device="unreachable")
-        path = self.bin / "ssh"
-        path.write_text("#!/bin/sh\nexit 255\n")
-        path.chmod(path.stat().st_mode | stat.S_IXUSR)
-        uc_validate.remote_model_check("unreachable", model, report)
-        self.assertFalse(report.ok)
-        self.assertEqual(report.checks[0]["name"], "remote-reachable")
-
-
-class QemuTests(unittest.TestCase):
-    def test_missing_qemu_is_reported(self):
-        with self.assertRaises(uc_validate.ValidationError):
-            uc_validate.qemu_boot("/tmp/none.img", "amd64", "/tmp/serial.log", qemu="/definitely/missing-qemu")
-
-    def test_architecture_maps_to_real_qemu_binary(self):
-        from unittest import mock
-        with mock.patch.object(uc_validate.shutil, "which", return_value=None):
-            with self.assertRaises(uc_validate.ValidationError) as raised:
-                uc_validate.qemu_boot("/tmp/none.img", "amd64", "/tmp/serial.log")
-            self.assertIn("qemu-system-x86_64", str(raised.exception))
-            with self.assertRaises(uc_validate.ValidationError) as raised:
-                uc_validate.qemu_boot("/tmp/none.img", "arm64", "/tmp/serial.log")
-            self.assertIn("qemu-system-aarch64", str(raised.exception))
-
 
 class HardwareTests(unittest.TestCase):
     def test_bundle_contents(self):

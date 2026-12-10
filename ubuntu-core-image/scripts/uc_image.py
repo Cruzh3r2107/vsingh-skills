@@ -39,12 +39,7 @@ def run_checked(command, cwd=None, timeout=60):
     return result
 
 
-def extract_gadget_yaml(snap_path):
-    try:
-        result = run_checked(["unsquashfs", "-cat", str(snap_path), "meta/gadget.yaml"])
-    except ImageError as exc:
-        raise ImageError(f"cannot read gadget snap {snap_path}: {exc}") from exc
-    return result.stdout
+BIOS_BOOT_GUID = "21686148-6449-6E6F-744E-656564454649"
 
 
 def parse_gadget(text):
@@ -62,12 +57,43 @@ def parse_gadget(text):
         for item in volume.get("structure", []):
             if not isinstance(item, dict):
                 continue
-            entry = {key: item[key] for key in ("name", "role", "type", "filesystem", "size", "offset") if key in item}
+            # imagecraft's how-to: keep only name, role, type, filesystem and size, and the GPT
+            # half of a combined "MBR,GPT" type. Boot assets come from the seed, not `content:`.
+            entry = {key: item[key] for key in ("name", "role", "type", "filesystem", "size") if key in item}
+            if isinstance(entry.get("type"), str) and "," in entry["type"]:
+                entry["type"] = entry["type"].split(",", 1)[1].strip()
+            # Keep the pc gadget's raw BIOS Boot region so ubuntu-seed lands at the offset the
+            # gadget declares (snapd refuses to install otherwise). imagecraft needs a role and a
+            # filesystem on every item, and names in lowercase; it never formats a BIOS Boot item.
+            if entry.get("type") == BIOS_BOOT_GUID and not entry.get("role"):
+                entry.update(name="bios-boot", role="system-boot", filesystem="vfat")
+            # The 440-byte `mbr` structure is not a partition; imagecraft writes the MBR itself.
+            if not entry.get("role") or not entry.get("filesystem"):
+                continue
             structure.append(entry)
         volumes[name] = {"schema": volume.get("schema", "gpt"), "structure": structure}
     if not volumes:
         raise ImageError("gadget.yaml contains no usable volumes")
     return volumes
+
+
+def imagecraft_relabels(gadget_yaml):
+    """[(partition number, gadget name)] for structures imagecraft had to rename.
+
+    imagecraft only allows lowercase names, but snapd matches disk partitions to the
+    gadget by name, so the packed image's GPT labels are set back afterwards.
+    """
+    volumes = parse_gadget(gadget_yaml)
+    raw = yaml.safe_load(gadget_yaml)["volumes"]
+    fixes = []
+    for volume_name, volume in volumes.items():
+        originals = [s for s in raw[volume_name].get("structure", [])
+                     if s.get("role") or str(s.get("type", "")).upper() == BIOS_BOOT_GUID]
+        for number, (kept, original) in enumerate(zip(volume["structure"], originals), start=1):
+            if kept["name"] != original.get("name"):
+                fixes.append((number, original["name"]))
+        break  # imagecraft builds one volume: the first, as in scaffold()
+    return fixes
 
 
 def find_partition(volumes, role):
@@ -138,7 +164,7 @@ def scaffold(name, version, model_path, gadget_yaml, platforms, seed_snaps=None,
         part["uc-prepare-channel"] = channel
     if preseed:
         if not preseed_key:
-            raise ImageError("preseeding requires a broker-provisioned preseed key alias")
+            raise ImageError("preseeding requires a preseed signing key name")
         part["uc-prepare-preseed"] = True
         part["uc-prepare-preseed-sign-key"] = preseed_key
     volume = copy.deepcopy(volumes[selected_volume])
@@ -168,17 +194,6 @@ def scaffold(name, version, model_path, gadget_yaml, platforms, seed_snaps=None,
         "parts": {"uc-prepare": part},
     }
     return merge_dict(existing or {}, generated)
-
-
-def write_model_assertion(target_dir, model_path):
-    target = Path(target_dir) / "model.assertion"
-    source = Path(model_path)
-    if target.exists():
-        if sha256_file(target) != sha256_file(source):
-            raise ImageError("project already contains a different model.assertion")
-        return target
-    shutil.copyfile(source, target)
-    return target
 
 
 def ubuntu_image_command(model_path, output_dir=None, snaps=None, assertions=None, image_size=None,
@@ -213,20 +228,6 @@ def local_snap_metadata(path):
     return {"name": snap.get("name"), "type": snap.get("type", "app"), "architecture": snap.get("architectures", [])}
 
 
-def check_local_snaps(model, paths):
-    grade = model.get("grade")
-    if grade not in {"dangerous"} and paths:
-        raise ImageError(f"local snaps require a dangerous model, not {grade or 'unknown'}")
-    model_arch = model.get("architecture")
-    results = []
-    for path in paths:
-        metadata = local_snap_metadata(path)
-        if model_arch and metadata["architecture"] and model_arch not in metadata["architecture"]:
-            raise ImageError(f"local snap {path} does not support architecture {model_arch}")
-        results.append({"path": str(path), **metadata})
-    return results
-
-
 def tool_version(command):
     try:
         result = subprocess.run(command, text=True, capture_output=True, timeout=10, check=False)
@@ -251,43 +252,6 @@ def build_record(model_path, command, image_path, snap_manifest=None, extra=None
     if extra:
         record.update(extra)
     return record
-
-
-def check_offline_inputs(model, local_snaps, assertions):
-    missing = []
-    for path in local_snaps:
-        if not Path(path).is_file():
-            missing.append(str(path))
-    for path in assertions:
-        if not Path(path).is_file():
-            missing.append(str(path))
-    for snap in model.get("snaps", []):
-        if snap.get("source") and not Path(snap["source"]).is_file():
-            missing.append(str(snap["source"]))
-    return missing
-
-
-def input_digest(model_path, project_dir=None, local_snaps=None, assertions=None):
-    parts = [sha256_file(model_path)]
-    if project_dir:
-        yaml_path = Path(project_dir) / "imagecraft.yaml"
-        if yaml_path.is_file():
-            parts.append(sha256_file(yaml_path))
-    for path in list(local_snaps or []) + list(assertions or []):
-        if Path(path).is_file():
-            parts.append(sha256_file(path))
-    return hashlib.sha256("\n".join(parts).encode()).hexdigest()
-
-
-def write_build_state(path, data):
-    Path(path).write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-
-
-def read_build_state(path):
-    try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
 
 
 SEED_OVERHEAD = 64 * 1024 ** 2   # boot assets (shim, grub), recovery-system dir, assertions

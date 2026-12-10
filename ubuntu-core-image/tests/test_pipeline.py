@@ -243,6 +243,18 @@ class SeedCheckTests(unittest.TestCase):
         self.assertEqual(result["unknown"], ["a"])
 
 
+class ImagecraftLayoutTests(unittest.TestCase):
+    def test_pc_gadget_keeps_bios_boot_and_relabels_it(self):
+        import uc_image
+        gadget = (FIXTURES / "gadget-pc-24-amd64.yaml").read_text()
+        structure = uc_image.parse_gadget(gadget)["pc"]["structure"]
+        self.assertEqual([s["name"] for s in structure],
+                         ["bios-boot", "ubuntu-seed", "ubuntu-boot", "ubuntu-save", "ubuntu-data"])
+        for item in structure:
+            self.assertEqual(set(item), {"name", "role", "type", "filesystem", "size"})
+        self.assertEqual(uc_image.imagecraft_relabels(gadget), [(1, "BIOS Boot")])
+
+
 class SignedModelCheckTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -429,6 +441,12 @@ class LxdHelperTests(unittest.TestCase):
         with mock.patch.object(uc_lxd, "lxc", side_effect=responses):
             with self.assertRaises(uc_lxd.LxdError):
                 uc_lxd.ensure_builder({"ubuntu-image"}, log=None)
+
+    def test_lxc_never_inherits_stdin(self):
+        with mock.patch.object(uc_lxd.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+            uc_lxd.lxc(["init", "img", "uc-test-x", "--vm"])
+            self.assertIs(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
 
     def test_parse_size(self):
         self.assertEqual(uc_lxd.parse_size("1.50GiB"), 1.5 * 1024 ** 3)

@@ -24,7 +24,8 @@ IDENTITY_FIELDS = {"authority-id", "brand-id", "sign-key-sha3-384", "store"}
 HEADER_ORDER = [
     "type",
     "series",
-    "profile",
+    "authority-id",
+    "brand-id",
     "model",
     "architecture",
     "base",
@@ -38,7 +39,6 @@ HEADER_ORDER = [
 MODEL_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 SNAP_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 SNAP_ID_RE = re.compile(r"^[A-Za-z0-9]{32}$")
-PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 BASE_RE = re.compile(r"^core(?:[0-9]+)?$")
 TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
 
@@ -137,30 +137,6 @@ def ordered_model(model):
     return result
 
 
-def normalize_request(reference=None, overrides=None, profile=None, timestamp=None):
-    source = dict(reference or {})
-    for field in IDENTITY_FIELDS:
-        source.pop(field, None)
-    source.pop("timestamp", None)
-    source.pop("sign-key-sha3-384", None)
-    if overrides:
-        for key, value in overrides.items():
-            if key in IDENTITY_FIELDS:
-                raise ValueError(f"{key} is resolved by the broker profile; use --profile instead")
-            source[key] = value
-    source.setdefault("type", "model")
-    source.setdefault("series", SERIES)
-    if profile:
-        source["profile"] = profile
-    if timestamp:
-        source["timestamp"] = timestamp
-    return ordered_model(source)
-
-
-def render_json(model):
-    return json.dumps(model, indent=2, sort_keys=False) + "\n"
-
-
 def validate_timestamp(value):
     if not isinstance(value, str) or not TIMESTAMP_RE.match(value):
         return False
@@ -189,14 +165,10 @@ def validate_model(model, require_identity=False, allow_delegated=False):
     if str(model.get("series")) != SERIES:
         error("series must be '16'")
 
-    profile = model.get("profile")
     brand = model.get("brand-id")
     authority = model.get("authority-id")
-    if profile is not None:
-        if not isinstance(profile, str) or not PROFILE_RE.match(profile):
-            error("profile must be a lowercase alias such as 'prod-pi'")
-    elif require_identity and not brand:
-        error("a broker profile or brand-id is required before signing")
+    if require_identity and not brand:
+        error("brand-id is required in a signed model")
     if brand is not None and (not isinstance(brand, str) or not brand.strip()):
         error("brand-id must be a non-empty string")
     if authority is not None and (not isinstance(authority, str) or not authority.strip()):
@@ -458,25 +430,6 @@ def lookup_snap(name, channel=None, architecture=None, metadata_file=None):
     return store_lookup(name, channel, architecture)
 
 
-def resolve_snap(name, channel=None, architecture=None, metadata_file=None, fallback_id=None):
-    try:
-        result = lookup_snap(name, channel, architecture, metadata_file)
-        result["resolved"] = True
-        return result
-    except ValueError as exc:
-        if not fallback_id:
-            raise
-        return {
-            "name": name,
-            "snap-id": fallback_id,
-            "channel": channel,
-            "architecture": architecture,
-            "revision": None,
-            "resolved": False,
-            "warning": f"using the supplied snap ID after lookup failed: {exc}",
-        }
-
-
 def parse_size(value):
     if isinstance(value, int):
         return value
@@ -488,53 +441,6 @@ def parse_size(value):
     unit = match.group(2)
     multiplier = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}[unit]
     return int(number * multiplier)
-
-
-def estimate_seed_size(model, metadata_file=None, architecture=None):
-    target_architecture = architecture or model.get("architecture")
-    entries = []
-    total = 0
-    unknown = []
-    for snap in model.get("snaps", []):
-        name = snap.get("name")
-        source = snap.get("source")
-        if source and Path(source).is_file():
-            size = Path(source).stat().st_size
-            entry = {
-                "name": name,
-                "size": size,
-                "channel": None,
-                "revision": None,
-                "source": "local",
-            }
-        else:
-            try:
-                info = lookup_snap(
-                    name,
-                    channel=snap.get("default-channel"),
-                    architecture=target_architecture,
-                    metadata_file=metadata_file,
-                )
-                size = info.get("size")
-                entry = {
-                    "name": name,
-                    "size": size,
-                    "channel": info.get("channel"),
-                    "revision": info.get("revision"),
-                    "source": "store",
-                }
-            except ValueError as exc:
-                entry = {"name": name, "size": None, "error": str(exc), "source": "unknown"}
-                unknown.append(name)
-        entries.append(entry)
-        if entry.get("size") is not None:
-            total += entry["size"]
-    return {
-        "architecture": target_architecture,
-        "entries": entries,
-        "total_bytes": total,
-        "unknown": unknown,
-    }
 
 
 def diff_models(left, right):
